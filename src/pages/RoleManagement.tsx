@@ -12,9 +12,10 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { toast } from "sonner";
 import { KeyRound, Pencil, Trash2, UserPlus } from "lucide-react";
 import { writeAppLog } from "@/lib/appLogger";
+import { ReportAccessManagement } from "@/modules/report-cards/ReportAccessManagement";
 
 type AppRole = "admin" | "manager" | "user";
-type AccessLevel = "admin" | "both_edit" | "both_view" | "students_only" | "teachers_only";
+type AccessLevel = "admin" | "both_edit" | "both_view" | "students_only" | "teachers_only" | "students_view" | "cashbook_only";
 
 interface UserRole {
   id: string;
@@ -44,9 +45,14 @@ type PermissionRow = {
   can_edit_teachers: boolean;
   can_edit_salaries: boolean;
   can_manage_roles: boolean;
+  can_manage_cashbook?: boolean;
 };
 
 const accessOptions: Array<{ value: AccessLevel; label: string; description: string }> = [
+  {
+    value: "cashbook_only", label: "Cashbook only",
+    description: "Can manage Cash Book entries, customers, reports, and settings. No access to student, teacher, or administration modules.",
+  },
   {
     value: "admin",
     label: "Admin",
@@ -72,10 +78,15 @@ const accessOptions: Array<{ value: AccessLevel; label: string; description: str
     label: "Teachers only",
     description: "Can only view Pending Salaries and pay pending salaries. Cannot edit salary records.",
   },
+  {
+    value: "students_view", label: "Students view only",
+    description: "Can only view the student list and student details. Cannot edit records or collect fees.",
+  },
 ];
 
 const accessFromPermissions = (permissions?: PermissionRow): AccessLevel => {
   if (!permissions) return "students_only";
+  if (permissions.can_manage_cashbook && !permissions.can_view_students && !permissions.can_view_teachers && !permissions.can_manage_roles) return "cashbook_only";
   if (
     permissions.can_view_students &&
     permissions.can_edit_students &&
@@ -106,6 +117,7 @@ const accessFromPermissions = (permissions?: PermissionRow): AccessLevel => {
     return "both_view";
   }
   if (permissions.can_view_teachers && !permissions.can_view_students) return "teachers_only";
+  if (permissions.can_view_students && !permissions.can_edit_students && !permissions.can_view_teachers && !permissions.can_manage_roles) return "students_view";
   return "students_only";
 };
 
@@ -126,7 +138,7 @@ export default function RoleManagement() {
   const [updatingPassword, setUpdatingPassword] = useState(false);
 
   const isAccessLevel = (value: string): value is AccessLevel =>
-    value === "admin" || value === "both_edit" || value === "both_view" || value === "students_only" || value === "teachers_only";
+    value === "admin" || value === "both_edit" || value === "both_view" || value === "students_only" || value === "teachers_only" || value === "students_view" || value === "cashbook_only";
 
   const fetchAuthUsers = async () => {
     const {
@@ -290,7 +302,7 @@ export default function RoleManagement() {
 
       const { data: permissionsData } = await supabase
         .from("user_permissions")
-        .select("user_id, can_view_students, can_edit_students, can_edit_fees, can_view_teachers, can_edit_teachers, can_edit_salaries, can_manage_roles");
+        .select("user_id, can_view_students, can_edit_students, can_edit_fees, can_view_teachers, can_edit_teachers, can_edit_salaries, can_manage_roles, can_manage_cashbook");
       const permissionsById = new Map(
         (permissionsData ?? []).map((permission) => [permission.user_id, permission as PermissionRow])
       );
@@ -362,6 +374,7 @@ export default function RoleManagement() {
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to create user";
       toast.error(message);
+      await fetchRoles();
     }
     setCreating(false);
   };
@@ -479,6 +492,17 @@ export default function RoleManagement() {
 
   const getAccessPermissions = (accessLevel: AccessLevel) => {
     switch (accessLevel) {
+      case "cashbook_only":
+        return {
+          can_view_students: false, can_edit_students: false, can_edit_fees: false,
+          can_view_teachers: false, can_edit_teachers: false, can_edit_salaries: false,
+          can_manage_cashbook: true,
+        };
+      case "students_view":
+        return {
+          can_view_students: true, can_edit_students: false, can_edit_fees: false,
+          can_view_teachers: false, can_edit_teachers: false, can_edit_salaries: false,
+        };
       case "admin":
         return {
           can_view_students: true,
@@ -536,7 +560,8 @@ export default function RoleManagement() {
       <div>
         <h1 className="text-2xl font-bold text-foreground">Role Management</h1>
         <p className="text-sm text-muted-foreground">Manage user roles and permissions</p>
-      </div>
+        </div>
+        <ReportAccessManagement />
 
       <Card>
         <CardHeader><CardTitle className="text-lg flex items-center gap-2"><UserPlus className="h-5 w-5" /> Add New User</CardTitle></CardHeader>

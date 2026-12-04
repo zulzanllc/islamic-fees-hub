@@ -1,5 +1,9 @@
-import { useState, useMemo, useEffect } from "react";
-import { useTeachers, useTeacherSalaries, useTeacherLoans, useTeacherSalarySettings } from "@/store/useTeacherStore";
+import { DateInput } from "@/components/DateInput";
+import { formatPortalDate, formatPortalDateTime } from "@/lib/formatDate";
+import { useState, useMemo, useEffect, useRef } from "react";
+import { useTeacherSecurity } from "@/hooks/useTeacherSecurity";
+import { securityDue, securityMonthlyAmount } from "@/lib/teacherSecurityDeposit";
+import { useTeachers, useTeacherSalaries, useTeacherLoans, useTeacherSalarySettings, useTeacherShortHours } from "@/store/useTeacherStore";
 import { useTeacherAdvances } from "@/store/useTeacherAdvances";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -14,6 +18,7 @@ import { Plus, AlertCircle, Printer, Pencil, Trash2, Search } from "lucide-react
 import { toast } from "sonner";
 import { format } from "date-fns";
 import { formatPKR } from "@/lib/currency";
+import { formatFeeMonth } from "@/lib/formatMonth";
 import { getProratedMonthlyAmount, isJoiningMonth } from "@/lib/proration";
 import { getEffectiveTeacherMonthlySalary } from "@/lib/teacherSalary";
 import { getTeacherPendingSalaryDetails } from "@/lib/teacherPendingSalary";
@@ -21,6 +26,7 @@ import { getLoanDeductionStartMonth, getTeacherLoansWithCalculatedBalance, isLoa
 import { useAuth } from "@/hooks/useAuth";
 import ProofUpload from "@/components/ProofUpload";
 import type { TeacherLoan } from "@/types";
+import { getAdvanceRecoveryDue, getLegacyAdvanceForMonth, getSalaryAdvanceDeduction, getSalaryRecoveryCorrection } from "@/lib/teacherAdvanceRecovery";
 
 type LoanRepaymentEdit = {
   repaymentType: TeacherLoan["repaymentType"];
@@ -31,20 +37,25 @@ type LoanRepaymentEdit = {
 };
 
 export default function TeacherSalaries() {
+  const { schedule: securitySchedule, loading: securityLoading, refresh: refreshSecurity } = useTeacherSecurity();
   const { teachers } = useTeachers();
   const { salaries, loading, addSalary, updateSalary, deleteSalary } = useTeacherSalaries();
   const { loans, updateLoan } = useTeacherLoans();
-  const { settings } = useTeacherSalarySettings();
-  const { advances } = useTeacherAdvances();
+  const { settings, loading: settingsLoading } = useTeacherSalarySettings();
+  const { shortHours } = useTeacherShortHours();
+  const { advances, fetchAdvances, loading: advancesLoading } = useTeacherAdvances();
   const { permissions } = useAuth();
   const [open, setOpen] = useState(false);
+  const [savingSalary, setSavingSalary] = useState(false);
+  const submittingSalary = useRef(false);
+  const salaryRequestId = useRef<string>();
   const [filterTeacher, setFilterTeacher] = useState("all");
   const [filterMonth, setFilterMonth] = useState("all");
   const [filterMode, setFilterMode] = useState("all");
   const [salaryTeacherSearch, setSalaryTeacherSearch] = useState("");
   const [filterTeacherSearch, setFilterTeacherSearch] = useState("");
   const [editOpen, setEditOpen] = useState(false);
-  const [editSalary, setEditSalary] = useState<{ id: string; otherDeduction: number; notes: string; baseSalary: number; loanDeduction: number; bonusAmount: number } | null>(null);
+  const [editSalary, setEditSalary] = useState<{ id: string; otherDeduction: number; shortMinutes: number; attendanceDeduction: number; notes: string; baseSalary: number; loanDeduction: number; bonusAmount: number; advanceDeductionSnapshot?: number | null; advanceRecoveryAmount?: number | null; securityDepositDeduction?: number; previousSettledAmount?: number } | null>(null);
   const [form, setForm] = useState({
     teacherId: "",
     month: format(new Date(), "yyyy-MM"),
@@ -52,7 +63,7 @@ export default function TeacherSalaries() {
     otherDeduction: 0,
     notes: "",
     datePaid: format(new Date(), "yyyy-MM-dd"),
-    paymentMode: "cash" as "cash" | "online",
+    paymentMode: "cash" as "cash" | "online" | "bank_transfer",
     receiptUrl: "",
     proofImageUrl: "",
     skipLoanDeduction: false,
@@ -76,9 +87,13 @@ export default function TeacherSalaries() {
     : 0;
   const isBaseSalaryProrated =
     Boolean(selectedTeacher) && isJoiningMonth(selectedTeacher?.joiningDate ?? "", form.month);
-  const advanceForMonth = advances
-    .filter((advance) => advance.teacherId === form.teacherId && advance.month === form.month)
-    .reduce((sum, advance) => sum + advance.amount, 0);
+  const perMinuteSalary = selectedTeacher?.perMinuteSalary ?? 0;
+  const totalWorkingMinutes =
+    perMinuteSalary > 0 ? Math.round(baseSalary / perMinuteSalary) : 0;
+  const selectedShortHours = shortHours.find((item) => item.teacherId === form.teacherId && item.month === form.month);
+  const shortMinutes = selectedShortHours?.shortMinutes ?? 0;
+  const attendanceDeduction = selectedShortHours?.deductionAmount ?? 0;
+  const legacyAdvanceForMonth = getLegacyAdvanceForMonth(advances, form.teacherId, form.month);
 
   useEffect(() => {
     if (!open || !form.teacherId) {
@@ -182,7 +197,16 @@ export default function TeacherSalaries() {
   const scheduledLoanDeduction = loanDeductionDetails.reduce((total, item) => total + item.scheduledDeduction, 0);
   const loanDeduction = form.skipLoanDeduction ? 0 : scheduledLoanDeduction;
 
-  const netPaid = baseSalary + form.bonusAmount - loanDeduction - advanceForMonth - form.otherDeduction;
+  const trackedAdvanceDeduction = getAdvanceRecoveryDue(advances, form.teacherId, form.month,
+    baseSalary + form.bonusAmount - loanDeduction - legacyAdvanceForMonth - attendanceDeduction - form.otherDeduction, form.datePaid);
+  const advanceForMonth = legacyAdvanceForMonth + trackedAdvanceDeduction;
+  const salaryBeforeSecurity = baseSalary + form.bonusAmount - loanDeduction - advanceForMonth - attendanceDeduction - form.otherDeduction;
+  const monthSalaryRecords = salaries.filter(s => s.teacherId === form.teacherId && s.month === form.month);
+  const securityRate = securityMonthlyAmount(securitySchedule, form.teacherId, form.month, monthSalaryRecords.length > 0);
+  const enrolledSecurity = !!securitySchedule?.months.some(m => m.teacher_id === form.teacherId && m.month === form.month)
+    || (!!securitySchedule?.enabled && form.month >= securitySchedule.start_month && !monthSalaryRecords.length);
+  const securityDeduction = securityDue(securityRate, monthSalaryRecords.reduce((s,r) => s + (r.securityDepositDeduction ?? 0), 0), securitySchedule?.enabled ? salaryBeforeSecurity : 0);
+  const netPaid = salaryBeforeSecurity - securityDeduction;
 
   const currentMonth = format(new Date(), "yyyy-MM");
   const pendingSalaryDetails = useMemo(
@@ -194,13 +218,15 @@ export default function TeacherSalaries() {
             teacher,
             month: currentMonth,
             salaries,
-            loans,
-            advances,
-            annualIncrementPercentage: settings.annualIncrementPercentage,
-          })
-        )
+          loans,
+          advances,
+          shortHours,
+          annualIncrementPercentage: settings.annualIncrementPercentage,
+              securitySchedule,
+        })
+      )
         .filter((details) => details.status !== "paid" && details.pendingAmount > 0),
-    [teachers, salaries, loans, advances, currentMonth, settings.annualIncrementPercentage]
+    [teachers, salaries, loans, advances, shortHours, currentMonth, settings.annualIncrementPercentage, securitySchedule]
   );
   const pendingTeacherTotal = pendingSalaryDetails.reduce((sum, details) => sum + details.pendingAmount, 0);
 
@@ -227,6 +253,7 @@ export default function TeacherSalaries() {
   }, [teachers, filterTeacherSearch]);
 
   const handleSubmit = async () => {
+    if (submittingSalary.current || settingsLoading || advancesLoading || loading || securityLoading) return;
     if (!form.teacherId) { toast.error("Select a teacher"); return; }
     if (paidForSelectedMonth.has(form.teacherId)) { toast.error("Salary already paid for this teacher this month"); return; }
     if (form.paymentMode === "online" && !form.proofImageUrl) { toast.error("Please upload payment proof for online payment"); return; }
@@ -249,13 +276,20 @@ export default function TeacherSalaries() {
         return;
       }
     }
+    submittingSalary.current = true;
+    setSavingSalary(true);
     try {
+      salaryRequestId.current ??= crypto.randomUUID();
       await addSalary({
         teacherId: form.teacherId, month: form.month, baseSalary, loanDeduction: loanDeduction + advanceForMonth,
-        otherDeduction: form.otherDeduction, netPaid, datePaid: form.datePaid, notes: form.notes,
+        otherDeduction: form.otherDeduction, shortMinutes, attendanceDeduction, netPaid, datePaid: form.datePaid, notes: form.notes,
         paymentMode: form.paymentMode, receiptUrl: form.receiptUrl,
         proofImageUrl: form.proofImageUrl, bonusAmount: form.bonusAmount, customAmount: 0,
-      });
+        ...(enrolledSecurity ? { securityDepositDeduction: securityDeduction, securityDepositRate: securityRate } : {}),
+        ...(settings.advanceRecoveryEnabled !== undefined ? { advanceDeductionSnapshot: advanceForMonth, advanceRecoveryAmount: trackedAdvanceDeduction } : {}),
+      }, salaryRequestId.current);
+      await fetchAdvances?.().catch(() => undefined);
+      await refreshSecurity();
       for (const item of loanDeductionDetails) {
         const repaymentChanged =
           item.loan.repaymentType !== item.effectiveLoan.repaymentType ||
@@ -281,6 +315,7 @@ export default function TeacherSalaries() {
         await updateLoan(item.loan.id, loanUpdates);
       }
       toast.success("Salary recorded");
+      salaryRequestId.current = undefined;
       setOpen(false);
       setForm({
         teacherId: "", month: format(new Date(), "yyyy-MM"), bonusAmount: 0, otherDeduction: 0, notes: "",
@@ -291,21 +326,21 @@ export default function TeacherSalaries() {
       setLoanRepaymentEdits({});
     } catch (error) {
       console.error("Failed to record salary", error);
-      toast.error("Failed to record salary. Please check database migrations and try again.");
+      const detail = error && typeof error === "object" && "message" in error ? String(error.message) : "Please try again.";
+      toast.error(`Salary was not confirmed. ${detail}`);
+    } finally {
+      submittingSalary.current = false;
+      setSavingSalary(false);
     }
   };
 
   const getTeacherName = (id: string) => teachers.find((t) => t.id === id)?.name ?? "Unknown";
-  const getAdvanceDeductionForSalary = (teacherId: string, month: string) =>
-    advances
-      .filter((advance) => advance.teacherId === teacherId && advance.month === month)
-      .reduce((sum, advance) => sum + advance.amount, 0);
 
   const printSalarySlip = (salaryId: string) => {
     const s = salaries.find((sal) => sal.id === salaryId);
     if (!s) return;
     const teacher = teachers.find((t) => t.id === s.teacherId);
-    const advanceDeduction = getAdvanceDeductionForSalary(s.teacherId, s.month);
+    const advanceDeduction = getSalaryAdvanceDeduction(s, advances);
     const loanOnlyDeduction = Math.max(0, s.loanDeduction - advanceDeduction);
     const win = window.open("", "_blank", "width=600,height=700");
     if (!win) return;
@@ -342,9 +377,9 @@ export default function TeacherSalaries() {
         <span class="label">Teacher Name:</span><span class="value">${teacher?.name ?? "Unknown"}</span>
         <span class="label">CNIC:</span><span class="value">${teacher?.cnic ?? "—"}</span>
         <span class="label">Contact:</span><span class="value">${teacher?.contact ?? "—"}</span>
-        <span class="label">Date Paid:</span><span class="value">${s.datePaid}</span>
-        <span class="label">Payment Mode:</span><span class="value">${s.paymentMode === "online" ? "Online" : "Cash"}</span>
-        <span class="label">Joining Date:</span><span class="value">${teacher?.joiningDate ?? "—"}</span>
+        <span class="label">Date Paid:</span><span class="value">${formatPortalDate(s.datePaid)}</span>
+        <span class="label">Payment Mode:</span><span class="value">${s.paymentMode === "bank_transfer" ? "Bank Transfer" : s.paymentMode === "online" ? "Online" : "Cash"}</span>
+        <span class="label">Joining Date:</span><span class="value">${formatPortalDate(teacher?.joiningDate, "—")}</span>
       </div>
       <table>
         <thead><tr><th>Description</th><th class="amount">Amount</th></tr></thead>
@@ -353,6 +388,8 @@ export default function TeacherSalaries() {
           ${s.bonusAmount > 0 ? `<tr><td>Bonus</td><td class="amount">${formatPKR(s.bonusAmount)}</td></tr>` : ""}
           <tr><td>Loan Deduction</td><td class="amount deduction">-${formatPKR(loanOnlyDeduction)}</td></tr>
           <tr><td>Advance Salary Deduction</td><td class="amount deduction">-${formatPKR(advanceDeduction)}</td></tr>
+          <tr><td>Security Deposit Deduction</td><td class="amount deduction">-${formatPKR(s.securityDepositDeduction ?? 0)}</td></tr>
+          <tr><td>Short Hours Deduction${s.shortMinutes > 0 ? ` (${s.shortMinutes} min)` : ""}</td><td class="amount deduction">-${formatPKR(s.attendanceDeduction)}</td></tr>
           <tr><td>Other Deduction</td><td class="amount deduction">-${formatPKR(s.otherDeduction)}</td></tr>
           <tr class="net-row"><td><strong>Net Pay</strong></td><td class="amount">${formatPKR(s.netPaid)}</td></tr>
         </tbody>
@@ -362,7 +399,7 @@ export default function TeacherSalaries() {
         <div class="sig-line">Teacher Signature</div>
         <div class="sig-line">Authorized Signature</div>
       </div>
-      <p class="print-date">Printed on: ${format(new Date(), "yyyy-MM-dd HH:mm")}</p>
+      <p class="print-date">Printed on: ${formatPortalDateTime(new Date())}</p>
       </body></html>
     `);
     win.document.close();
@@ -373,40 +410,51 @@ export default function TeacherSalaries() {
     setEditSalary({
       id: salary.id,
       otherDeduction: salary.otherDeduction,
+      shortMinutes: salary.shortMinutes,
+      attendanceDeduction: salary.attendanceDeduction,
       notes: salary.notes,
       baseSalary: salary.baseSalary,
       loanDeduction: salary.loanDeduction,
       bonusAmount: salary.bonusAmount,
+      advanceDeductionSnapshot: salary.advanceDeductionSnapshot,
+      advanceRecoveryAmount: salary.advanceRecoveryAmount,
+      securityDepositDeduction: salary.securityDepositDeduction,
+      previousSettledAmount: salary.securityDepositRate != null ? salaries.filter(s => s.id !== salary.id && s.teacherId === salary.teacherId && s.month === salary.month).reduce((sum,s) => sum+s.netPaid+s.loanDeduction+s.attendanceDeduction+s.otherDeduction+(s.securityDepositDeduction ?? 0)-s.bonusAmount,0) : undefined,
     });
     setEditOpen(true);
   };
 
   const handleEditSave = async () => {
     if (!editSalary) return;
-    const newNet = editSalary.baseSalary + editSalary.bonusAmount - editSalary.loanDeduction - editSalary.otherDeduction;
+    const correction = getSalaryRecoveryCorrection(editSalary);
+    if (correction.netPaid < 0) { toast.error("Deductions exceed the salary available"); return; }
     const error = await updateSalary(editSalary.id, {
       bonusAmount: editSalary.bonusAmount,
+      shortMinutes: editSalary.shortMinutes,
+      attendanceDeduction: editSalary.attendanceDeduction,
       otherDeduction: editSalary.otherDeduction,
-      netPaid: newNet,
+      ...correction,
       notes: editSalary.notes,
     });
     if (error) {
-      toast.error("Failed to update salary record");
+      toast.error(`Failed to update salary record. ${error.message}`);
       return;
     }
     toast.success("Salary record updated");
+    await fetchAdvances?.().catch(() => undefined);
     setEditOpen(false);
     setEditSalary(null);
   };
 
   const handleDeleteSalary = async (id: string) => {
-    if (!confirm("Are you sure you want to delete this salary record? This action cannot be undone.")) return;
+    if (!confirm("Delete this salary record? Any linked Cash Book entry will also be removed. This corrects the records; it does not record a cash refund.")) return;
     const error = await deleteSalary(id);
     if (error) {
       toast.error("Failed to delete salary record");
       return;
     }
     toast.success("Salary record deleted");
+    await fetchAdvances?.().catch(() => undefined);
   };
 
   return (
@@ -419,6 +467,7 @@ export default function TeacherSalaries() {
         <Dialog
           open={open}
           onOpenChange={(nextOpen) => {
+              if (submittingSalary.current) return;
             setOpen(nextOpen);
             if (!nextOpen) {
               setSalaryTeacherSearch("");
@@ -460,15 +509,15 @@ export default function TeacherSalaries() {
                 </Select>
               </div>
               <div><Label>Month</Label><Input type="month" value={form.month} onChange={(e) => { setForm({ ...form, month: e.target.value, teacherId: "", skipLoanDeduction: false }); setSalaryTeacherSearch(""); }} /></div>
-              <div><Label>Date Paid</Label><Input type="date" value={form.datePaid} onChange={(e) => setForm({ ...form, datePaid: e.target.value })} /></div>
+              <div><Label>Date Paid</Label><DateInput value={form.datePaid} onChange={(e) => setForm({ ...form, datePaid: e.target.value })} /></div>
 
               {/* Payment Mode */}
               <div><Label>Payment Mode</Label>
-                <Select value={form.paymentMode} onValueChange={(v: "cash" | "online") => setForm({ ...form, paymentMode: v })}>
+                <Select value={form.paymentMode} onValueChange={(v: "cash" | "online" | "bank_transfer") => setForm({ ...form, paymentMode: v })}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="cash">Cash</SelectItem>
-                    <SelectItem value="online">Online</SelectItem>
+                    <SelectItem value="online">Online</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -490,7 +539,17 @@ export default function TeacherSalaries() {
                     Base Salary: <strong>{formatPKR(baseSalary)}</strong>
                     {isBaseSalaryProrated && <span className="text-xs text-muted-foreground"> (prorated from joining date)</span>}
                   </p>
+                  <p>
+                    Per Minute Salary: <strong>{perMinuteSalary > 0 ? formatPKR(perMinuteSalary) : "-"}</strong>
+                    {totalWorkingMinutes > 0 && <span className="text-xs text-muted-foreground"> ({totalWorkingMinutes} working minutes)</span>}
+                  </p>
                   {form.bonusAmount > 0 && <p>Bonus: <strong className="text-primary">+{formatPKR(form.bonusAmount)}</strong></p>}
+                  {shortMinutes > 0 && (
+                    <p>
+                      Short Hours Deduction: <strong className="text-destructive">-{formatPKR(attendanceDeduction)}</strong>
+                      <span className="text-xs text-muted-foreground"> ({shortMinutes} minutes)</span>
+                    </p>
+                  )}
                   <p>Loan Deduction: <strong className="text-destructive">-{formatPKR(loanDeduction)}</strong></p>
                   {form.skipLoanDeduction && scheduledLoanDeduction > 0 && (
                     <p className="text-xs text-muted-foreground">
@@ -628,7 +687,8 @@ export default function TeacherSalaries() {
               <div><Label>Other Deduction</Label><Input type="number" value={form.otherDeduction} onChange={(e) => setForm({ ...form, otherDeduction: Number(e.target.value) })} /></div>
               <div><Label>Notes</Label><Input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></div>
               {selectedTeacher && <p className="text-sm font-semibold">Net Pay: <span className="text-primary">{formatPKR(netPaid)}</span></p>}
-              <Button className="w-full" onClick={handleSubmit}>Record Payment</Button>
+              {enrolledSecurity && <p className="text-sm">Security Deposit Deduction: <strong>{formatPKR(securityDeduction)}</strong> <span className="text-muted-foreground">(Monthly rate: {formatPKR(securityRate)})</span>{securityDeduction < securityRate && <span className="block text-muted-foreground">Limited by salary capacity or earlier collections this month.</span>}</p>}
+              <Button className="w-full" onClick={handleSubmit} disabled={savingSalary || settingsLoading || advancesLoading || loading || securityLoading}>{savingSalary ? "Recording..." : "Record Payment"}</Button>
             </div>
           </DialogContent>
         </Dialog>
@@ -657,6 +717,8 @@ export default function TeacherSalaries() {
                     </span>
                   </div>
                   <div className="space-y-1 border-t border-border pt-2 text-xs">
+                    {details.securityDeduction > 0 && <div className="flex justify-between gap-2"><span className="text-muted-foreground">Security Deposit Deduction</span><span className="font-medium text-destructive">-{formatPKR(details.securityDeduction)}</span></div>}
+                    {details.securityShortfall > 0 && <p className="text-muted-foreground">Security shortfall: {formatPKR(details.securityShortfall)}</p>}
                     <div className="flex justify-between gap-2">
                       <span className="text-muted-foreground">Base Salary</span>
                       <span className="font-medium">{formatPKR(details.baseSalary)}</span>
@@ -671,6 +733,12 @@ export default function TeacherSalaries() {
                       <span className="text-muted-foreground">Advance Deduction</span>
                       <span className="font-medium text-destructive">
                         {details.advanceTaken > 0 ? `-${formatPKR(details.advanceTaken)}` : "—"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-muted-foreground">Short Hours Deduction</span>
+                      <span className="font-medium text-destructive">
+                        {details.attendanceDeduction > 0 ? `-${formatPKR(details.attendanceDeduction)}` : "—"}
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
@@ -741,7 +809,7 @@ export default function TeacherSalaries() {
               <SelectContent>
                 <SelectItem value="all">All Months</SelectItem>
                 {[...new Set(salaries.map((s) => s.month))].sort().reverse().map((m) => (
-                  <SelectItem key={m} value={m}>{m}</SelectItem>
+                  <SelectItem key={m} value={m}>{formatFeeMonth(m)}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -750,7 +818,7 @@ export default function TeacherSalaries() {
               <SelectContent>
                 <SelectItem value="all">All Modes</SelectItem>
                 <SelectItem value="cash">Cash</SelectItem>
-                <SelectItem value="online">Online</SelectItem>
+                <SelectItem value="online">Online</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem>
               </SelectContent>
             </Select>
             {(filterTeacher !== "all" || filterMonth !== "all" || filterMode !== "all") && (
@@ -766,14 +834,13 @@ export default function TeacherSalaries() {
               (filterMode === "all" || s.paymentMode === filterMode)
             );
             return filtered.length === 0 ? <p className="text-sm text-muted-foreground text-center py-8">No salary payments found.</p> : (
-              <div className="max-h-[520px] overflow-auto rounded-md border">
-              <table className="w-full caption-bottom text-sm">
+              <Table className="w-full caption-bottom text-sm border">
                 <TableHeader className="bg-background shadow-sm [&_th]:sticky [&_th]:top-0 [&_th]:z-20 [&_th]:bg-background"><TableRow>
-                  <TableHead>S.No</TableHead><TableHead>Teacher</TableHead><TableHead>Month</TableHead><TableHead>Base</TableHead><TableHead>Bonus</TableHead><TableHead>Loan Ded.</TableHead><TableHead>Advance Ded.</TableHead><TableHead>Other Ded.</TableHead><TableHead>Net Paid</TableHead><TableHead>Mode</TableHead><TableHead>Date</TableHead><TableHead></TableHead>
+                  <TableHead>S.No</TableHead><TableHead>Teacher</TableHead><TableHead>Month</TableHead><TableHead>Base</TableHead><TableHead>Bonus</TableHead><TableHead>Loan Ded.</TableHead><TableHead>Advance Ded.</TableHead><TableHead>Short Ded.</TableHead><TableHead>Other Ded.</TableHead><TableHead>Security Deposit</TableHead><TableHead>Net Paid</TableHead><TableHead>Mode</TableHead><TableHead>Date</TableHead><TableHead></TableHead>
                 </TableRow></TableHeader>
                 <TableBody>
                   {filtered.map((s, index) => {
-                    const advanceDeduction = getAdvanceDeductionForSalary(s.teacherId, s.month);
+                    const advanceDeduction = getSalaryAdvanceDeduction(s, advances);
                     const loanOnlyDeduction = Math.max(0, s.loanDeduction - advanceDeduction);
 
                     return (
@@ -785,17 +852,26 @@ export default function TeacherSalaries() {
                       <TableCell className="text-primary">{s.bonusAmount > 0 ? `+${formatPKR(s.bonusAmount)}` : "—"}</TableCell>
                       <TableCell className="text-destructive">-{formatPKR(loanOnlyDeduction)}</TableCell>
                       <TableCell className="text-destructive">{advanceDeduction > 0 ? `-${formatPKR(advanceDeduction)}` : "—"}</TableCell>
+                      <TableCell className="text-destructive">
+                        {s.attendanceDeduction > 0 ? (
+                          <div>
+                            <div>-{formatPKR(s.attendanceDeduction)}</div>
+                            {s.shortMinutes > 0 && <div className="text-xs text-muted-foreground">{s.shortMinutes} min</div>}
+                          </div>
+                        ) : "—"}
+                      </TableCell>
                       <TableCell className="text-destructive">-{formatPKR(s.otherDeduction)}</TableCell>
+                      <TableCell>{formatPKR(s.securityDepositDeduction ?? 0)}</TableCell>
                       <TableCell className="font-semibold text-primary">{formatPKR(s.netPaid)}</TableCell>
                       <TableCell>
                         <Badge variant={s.paymentMode === "online" ? "default" : "secondary"}>
-                          {s.paymentMode}
+                          {s.paymentMode === "bank_transfer" ? "Bank Transfer" : s.paymentMode}
                         </Badge>
                         {s.receiptUrl && (
                           <a href={s.receiptUrl} target="_blank" rel="noopener noreferrer" className="text-xs text-primary ml-1 underline">receipt</a>
                         )}
                       </TableCell>
-                      <TableCell>{s.datePaid}</TableCell>
+                      <TableCell>{formatPortalDate(s.datePaid)}</TableCell>
                       <TableCell className="flex gap-1">
                         {permissions.canEditSalaries && (
                           <Button variant="ghost" size="icon" onClick={() => openEditDialog(s)} title="Edit">
@@ -814,8 +890,7 @@ export default function TeacherSalaries() {
                     </TableRow>
                   )})}
                 </TableBody>
-              </table>
-              </div>
+              </Table>
             );
           })()}
         </CardContent>
@@ -831,6 +906,14 @@ export default function TeacherSalaries() {
                 <Input type="number" min={0} value={editSalary.bonusAmount} onChange={(e) => setEditSalary({ ...editSalary, bonusAmount: Number(e.target.value) })} />
               </div>
               <div>
+                <Label>Short Minutes</Label>
+                <Input type="number" min={0} value={editSalary.shortMinutes} onChange={(e) => setEditSalary({ ...editSalary, shortMinutes: Number(e.target.value) })} />
+              </div>
+              <div>
+                <Label>Short Hours Deduction</Label>
+                <Input type="number" min={0} value={editSalary.attendanceDeduction} onChange={(e) => setEditSalary({ ...editSalary, attendanceDeduction: Number(e.target.value) })} />
+              </div>
+              <div>
                 <Label>Other Deduction</Label>
                 <Input type="number" value={editSalary.otherDeduction} onChange={(e) => setEditSalary({ ...editSalary, otherDeduction: Number(e.target.value) })} />
               </div>
@@ -839,7 +922,7 @@ export default function TeacherSalaries() {
                 <Input value={editSalary.notes} onChange={(e) => setEditSalary({ ...editSalary, notes: e.target.value })} />
               </div>
               <p className="text-sm font-semibold">
-                Updated Net Pay: <span className="text-primary">{formatPKR(editSalary.baseSalary + editSalary.bonusAmount - editSalary.loanDeduction - editSalary.otherDeduction)}</span>
+                Updated Net Pay: <span className="text-primary">{formatPKR(getSalaryRecoveryCorrection(editSalary).netPaid)}</span>
               </p>
               <Button className="w-full" onClick={handleEditSave}>Save Changes</Button>
             </div>

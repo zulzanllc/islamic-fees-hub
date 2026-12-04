@@ -6,14 +6,24 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
-type AccessLevel = "admin" | "both_edit" | "both_view" | "students_only" | "teachers_only";
+type AccessLevel = "admin" | "both_edit" | "both_view" | "students_only" | "teachers_only" | "students_view" | "cashbook_only";
 
 function isAccessLevel(value: unknown): value is AccessLevel {
-  return value === "admin" || value === "both_edit" || value === "both_view" || value === "students_only" || value === "teachers_only";
+  return value === "admin" || value === "both_edit" || value === "both_view" || value === "students_only" || value === "teachers_only" || value === "students_view" || value === "cashbook_only";
 }
 
 function getAccessPermissions(accessLevel: AccessLevel) {
   switch (accessLevel) {
+    case "cashbook_only":
+      return {
+        can_view_students: false, can_edit_students: false, can_edit_fees: false,
+        can_view_teachers: false, can_edit_teachers: false, can_edit_salaries: false,
+      };
+    case "students_view":
+      return {
+        can_view_students: true, can_edit_students: false, can_edit_fees: false,
+        can_view_teachers: false, can_edit_teachers: false, can_edit_salaries: false,
+      };
     case "admin":
       return {
         can_view_students: true,
@@ -172,6 +182,7 @@ serve(async (req) => {
       .upsert({
         user_id: userId,
         ...getAccessPermissions(accessLevel),
+        can_manage_cashbook: accessLevel === "cashbook_only",
         can_manage_roles: accessLevel === "admin",
         updated_at: new Date().toISOString(),
       }, { onConflict: "user_id" });

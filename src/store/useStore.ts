@@ -1,7 +1,9 @@
+import { cleanPersonName, validatePersonName, validateNewPersonBatch, personWriteError } from "@/lib/personNames";
 import { useState, useEffect, useCallback } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import type { Student, FeeStructure, Payment, StudentPaymentSubmission } from "@/types";
 import { writeAppLog } from "@/lib/appLogger";
+import { matchesPaymentRequest, paymentInsertRow, type NewPayment } from "@/lib/paymentRequest";
 
 export function useStudents() {
   const [students, setStudents] = useState<Student[]>([]);
@@ -17,8 +19,11 @@ export function useStudents() {
       setStudents(
         data.map((s) => ({
           id: s.id,
+          createdAt: s.created_at,
+          importedAt: s.imported_at ?? null,
           studentCode: (s as any).student_code ?? "",
           name: s.name,
+          nameUniquenessEnforced: (s as any).name_uniqueness_enforced === true,
           guardianName: s.guardian_name,
           contact: s.contact,
           classGrade: s.class_grade,
@@ -36,8 +41,10 @@ export function useStudents() {
   useEffect(() => { fetchStudents(); }, [fetchStudents]);
 
   const addStudent = useCallback(async (student: Omit<Student, "id" | "studentCode"> & { studentCode?: string }) => {
+    const nameError = validatePersonName(student.name, students, "student");
+    if (nameError) throw nameError;
     const insertData: Record<string, unknown> = {
-      name: student.name,
+      name: cleanPersonName(student.name),
       guardian_name: student.guardianName,
       contact: student.contact,
       class_grade: student.classGrade,
@@ -53,6 +60,7 @@ export function useStudents() {
       .insert(insertData as any)
       .select()
       .single();
+    if (error) throw personWriteError(error, "student");
     if (data) {
       await writeAppLog({
         action: "student_created",
@@ -68,12 +76,16 @@ export function useStudents() {
       await fetchStudents();
     }
     return data;
-  }, [fetchStudents]);
+  }, [fetchStudents, students]);
 
-  const bulkAddStudents = useCallback(async (students: Array<Omit<Student, "id" | "studentCode"> & { studentCode?: string }>) => {
-    const rows = students.map((s) => {
+  const bulkAddStudents = useCallback(async (importedStudents: Array<Omit<Student, "id" | "studentCode"> & { studentCode?: string }>) => {
+    const nameError = validateNewPersonBatch(importedStudents, students, "student");
+    if (nameError) return nameError;
+    const importedAt = new Date().toISOString();
+    const rows = importedStudents.map((s) => {
       const row: Record<string, unknown> = {
-        name: s.name,
+        imported_at: importedAt,
+        name: cleanPersonName(s.name),
         guardian_name: s.guardianName,
         contact: s.contact,
         class_grade: s.classGrade,
@@ -91,17 +103,18 @@ export function useStudents() {
       await writeAppLog({
         action: "students_imported",
         entityType: "student",
-        message: `Imported ${students.length} students`,
+        message: `Imported ${importedStudents.length} students`,
         details: {
-          count: students.length,
+          count: importedStudents.length,
         },
       });
     }
     await fetchStudents();
-    return error;
-  }, [fetchStudents]);
+    return error ? personWriteError(error, "student") : null;
+  }, [fetchStudents, students]);
 
   const updateStudent = useCallback(async (id: string, updates: Partial<Student>) => {
+    if (updates.name !== undefined) { const nameError = validatePersonName(updates.name, students, "student", id); if (nameError) throw nameError; }
     const mapped: Record<string, unknown> = {};
     if (updates.name !== undefined) mapped.name = updates.name;
     if (updates.guardianName !== undefined) mapped.guardian_name = updates.guardianName;
@@ -112,7 +125,8 @@ export function useStudents() {
     if (updates.monthlyFee !== undefined) mapped.monthly_fee = updates.monthlyFee;
     if (updates.openingDueAmount !== undefined) mapped.opening_due_amount = updates.openingDueAmount;
     if (updates.status !== undefined) mapped.status = updates.status;
-    await supabase.from("students").update(mapped).eq("id", id);
+    const { error } = await supabase.from("students").update(mapped).eq("id", id);
+    if (error) throw personWriteError(error, "student");
     await writeAppLog({
       action: "student_updated",
       entityType: "student",
@@ -121,7 +135,7 @@ export function useStudents() {
       details: updates as Record<string, unknown>,
     });
     await fetchStudents();
-  }, [fetchStudents]);
+  }, [fetchStudents, students]);
 
   const deleteStudent = useCallback(async (id: string) => {
     await supabase.from("students").delete().eq("id", id);
@@ -236,6 +250,7 @@ export function usePayments() {
       setPayments(
         data.map((p) => ({
           id: p.id,
+          createdAt: p.created_at,
           studentId: p.student_id,
           feeType: p.fee_type as "tuition" | "registration",
           amountPaid: Number(p.amount_paid),
@@ -257,29 +272,32 @@ export function usePayments() {
 
   useEffect(() => { fetchPayments(); }, [fetchPayments]);
 
-  const addPayment = useCallback(async (payment: Omit<Payment, "id" | "receiptNumber" | "receiptPrinted">) => {
+  const addPayment = useCallback(async (payment: NewPayment, requestId: string = crypto.randomUUID()) => {
     const receiptNumber = `RCP-${Date.now().toString(36).toUpperCase()}`;
-    const { data } = await supabase
+    let { data, error } = await supabase
       .from("payments")
       .insert({
-        student_id: payment.studentId,
-        fee_type: payment.feeType,
-        amount_paid: payment.amountPaid,
-        pending_fee_paid: payment.pendingFeePaid ?? 0,
-        date: payment.date,
-        fee_month: payment.feeMonth,
+        ...paymentInsertRow(payment),
+        id: requestId,
         receipt_number: receiptNumber,
-        notes: payment.notes,
-        collected_by: payment.collectedBy,
-        collected_by_email: payment.collectedByEmail ?? null,
-        payment_mode: payment.paymentMode,
-        proof_image_url: (payment as any).proofImageUrl || "",
       })
       .select()
       .single();
-    await fetchPayments();
+    let replay = false;
+    if (error?.code === "23505") {
+      const existing = await supabase.from("payments").select("*").eq("id", requestId).maybeSingle();
+      if (!existing.error && existing.data && matchesPaymentRequest(existing.data, payment)) {
+        data = existing.data;
+        error = null;
+        replay = true;
+      }
+    }
+    if (error) throw error;
+    if (!data) throw new Error("Payment was not confirmed. Please retry with the same details.");
+    // A refresh failure must not turn a confirmed payment into a failed save.
+    await fetchPayments().catch(() => setLoading(false));
     if (data) {
-      await writeAppLog({
+      if (!replay) await writeAppLog({
         action: "payment_created",
         entityType: "payment",
         entityId: data.id,
@@ -291,9 +309,10 @@ export function usePayments() {
           feeMonth: payment.feeMonth,
           paymentMode: payment.paymentMode,
         },
-      });
+      }).catch(() => undefined);
       return {
         id: data.id,
+        createdAt: data.created_at,
         studentId: data.student_id,
         feeType: data.fee_type as "tuition" | "registration",
         amountPaid: Number(data.amount_paid),

@@ -1,6 +1,8 @@
+import { formatPortalDate } from "@/lib/formatDate";
 import { useMemo, useRef, useState } from "react";
 import { useStudents, usePayments } from "@/store/useStore";
 import { useAuth } from "@/hooks/useAuth";
+import { isStudentViewOnly } from "@/lib/studentViewAccess";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -25,7 +27,7 @@ export default function Receipts() {
   const { user, permissions } = useAuth();
   const receiptRef = useRef<HTMLDivElement>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const canViewAllPaymentRecords = permissions.canManageRoles;
+  const canViewAllPaymentRecords = permissions.canManageRoles || isStudentViewOnly(permissions);
 
   const getStudentName = (id: string) =>
     students.find((s) => s.id === id)?.name ?? "Unknown";
@@ -62,7 +64,7 @@ export default function Receipts() {
     const copyLabel = isOriginal ? "Original" : "Duplicate";
 
     // Mark as printed after first print
-    if (isOriginal) {
+    if (isOriginal && !isStudentViewOnly(permissions)) {
       await supabase.from("payments").update({ receipt_printed: true } as any).eq("id", paymentId);
     }
 
@@ -94,7 +96,7 @@ export default function Receipts() {
           <div class="copy-label">${copyLabel}</div>
           <div class="details">
             <div class="row"><span class="label">Receipt #</span><span class="value">${payment.receiptNumber}</span></div>
-            <div class="row"><span class="label">Date</span><span class="value">${payment.date}</span></div>
+            <div class="row"><span class="label">Date</span><span class="value">${formatPortalDate(payment.date)}</span></div>
             <div class="row"><span class="label">Payment Mode</span><span class="value">${formatPaymentMode(payment.paymentMode)}</span></div>
             <div class="row"><span class="label">Student</span><span class="value">${student?.name ?? "Unknown"}</span></div>
             <div class="row"><span class="label">Class</span><span class="value">${student?.classGrade ?? "—"}</span></div>
@@ -163,7 +165,7 @@ export default function Receipts() {
                     <TableCell className="font-mono text-xs">
                       {p.receiptNumber}
                     </TableCell>
-                    <TableCell>{p.date}</TableCell>
+                    <TableCell>{formatPortalDate(p.date)}</TableCell>
                     <TableCell className="font-medium">
                       {getStudentName(p.studentId)}
                     </TableCell>

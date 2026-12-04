@@ -1,5 +1,8 @@
 import { NavLink } from "@/components/NavLink";
 import { useAuth } from "@/hooks/useAuth";
+import { isStudentViewOnly } from "@/lib/studentViewAccess";
+import { canAccessCashBook } from "@/lib/cashBookAccess";
+import { canAccessReportCards } from "@/modules/report-cards/access";
 import {
   LayoutDashboard,
   Users,
@@ -17,6 +20,8 @@ import {
   Send,
   UserMinus,
   FileClock,
+  TimerReset,
+  BookOpen,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -46,10 +51,12 @@ const teacherNav = [
   { title: "Dashboard", url: "/teacher-dashboard", icon: LayoutDashboard },
   { title: "Teachers", url: "/teachers", icon: GraduationCap },
   { title: "Salaries", url: "/teacher-salaries", icon: Wallet },
+  { title: "Security Deposits", url: "/teacher-security-deposits", icon: Wallet },
   { title: "Advance Salary", url: "/teacher-advances", icon: Banknote },
   { title: "Pending Salaries", url: "/pending-salaries", icon: AlertCircle },
   { title: "Loans", url: "/teacher-loans", icon: HandCoins },
   { title: "Attendance", url: "/teacher-attendance", icon: Clock },
+  { title: "Short Hours", url: "/teacher-short-hours", icon: TimerReset },
   { title: "Settings", url: "/teacher-settings", icon: Settings },
 ];
 
@@ -68,6 +75,7 @@ export function AppSidebar() {
     !permissions.canViewStudents &&
     !permissions.canManageRoles;
   const visibleStudentNav = studentNav.filter((item) => {
+    if (isStudentViewOnly(permissions)) return true;
     if (item.url === "/student-settings" || item.url === "/student-leaving") return permissions.canEditStudents;
     return true;
   });
@@ -134,6 +142,25 @@ export function AppSidebar() {
           </>
         )}
 
+        {canAccessCashBook(permissions) && (
+          <>
+            <SidebarGroup>
+              <SidebarGroupLabel>Cash Book</SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  <SidebarMenuItem>
+                    <SidebarMenuButton asChild tooltip="Cash Book">
+                      <NavLink to="/cash-book" className="hover:bg-sidebar-accent/50" activeClassName="bg-sidebar-accent text-sidebar-primary font-medium">
+                        <BookOpen className="h-4 w-4" /><span>Cash Book</span>
+                      </NavLink>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          </>
+        )}
+        {canAccessReportCards(permissions) && <SidebarGroup><SidebarGroupLabel>Academics</SidebarGroupLabel><SidebarGroupContent><SidebarMenu><SidebarMenuItem><SidebarMenuButton asChild tooltip="Report Cards"><NavLink to="/report-cards" className="hover:bg-sidebar-accent/50" activeClassName="bg-sidebar-accent text-sidebar-primary font-medium"><BookOpen className="h-4 w-4"/><span>Report Cards</span></NavLink></SidebarMenuButton></SidebarMenuItem></SidebarMenu></SidebarGroupContent></SidebarGroup>}
         {permissions.canManageRoles && (
           <>
             <SidebarGroup>

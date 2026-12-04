@@ -1,39 +1,14 @@
-import { useEffect, useRef } from "react";
-import { useLocation } from "react-router-dom";
+import { useEffect } from "react";
 import { useAuth } from "@/hooks/useAuth";
 import { purgeExpiredLogs, writeAppLog } from "@/lib/appLogger";
 
 export function ActivityMonitor() {
-  const location = useLocation();
   const { user, session } = useAuth();
-  const lastPathRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!session) return;
     purgeExpiredLogs();
   }, [session]);
-
-  useEffect(() => {
-    if (!session) return;
-
-    const nextPath = `${location.pathname}${location.search}`;
-    if (lastPathRef.current === nextPath) return;
-
-    lastPathRef.current = nextPath;
-    void writeAppLog({
-      source: "navigation",
-      action: "route_view",
-      entityType: "route",
-      entityId: location.pathname,
-      message: `Visited ${location.pathname}`,
-      details: {
-        pathname: location.pathname,
-        search: location.search,
-      },
-      actorEmail: user?.email ?? null,
-      path: nextPath,
-    });
-  }, [location.pathname, location.search, session, user?.email]);
 
   useEffect(() => {
     if (!session) return;

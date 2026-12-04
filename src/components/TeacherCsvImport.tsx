@@ -25,6 +25,7 @@ export interface CsvTeacher {
   joiningDate: string;
   status: "active" | "inactive";
   monthlySalary: number;
+  perMinuteSalary: number;
 }
 
 interface Props {
@@ -62,8 +63,8 @@ function parseCsvLine(line: string): string[] {
 }
 
 function downloadTemplate() {
-  const headers = ["Name", "Contact", "CNIC", "Monthly Salary", "Joining Date", "Status"];
-  const sample = ["Ahmed Khan", "03001234567", "12345-1234567-1", "25000", "2025-01-15", "active"];
+  const headers = ["Name", "Contact", "CNIC", "Monthly Salary", "Per Minute Salary", "Joining Date", "Status"];
+  const sample = ["Ahmed Khan", "03001234567", "12345-1234567-1", "25000", "3.5", "2025-01-15", "active"];
   const csv = [headers.join(","), sample.join(",")].join("\n");
   const blob = new Blob([csv], { type: "text/csv" });
   const url = URL.createObjectURL(blob);
@@ -79,6 +80,7 @@ export default function TeacherCsvImport({ onImport }: Props) {
   const [parsed, setParsed] = useState<CsvTeacher[]>([]);
   const [errors, setErrors] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
+  const importingRef = useRef(false);
   const [done, setDone] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -111,6 +113,7 @@ export default function TeacherCsvImport({ onImport }: Props) {
       const contactIdx = header.findIndex((h) => h.includes("contact") || h.includes("phone") || h.includes("mobile"));
       const cnicIdx = header.findIndex((h) => h.includes("cnic") || h.includes("nic") || h.includes("identity"));
       const salaryIdx = header.findIndex((h) => h.includes("salary") || h.includes("amount") || h.includes("pay"));
+      const perMinuteSalaryIdx = header.findIndex((h) => h.includes("perminute") || h.includes("minutesalary") || h.includes("permin"));
       const dateIdx = header.findIndex((h) => h.includes("joining") || h.includes("date"));
       const statusIdx = header.findIndex((h) => h.includes("status"));
 
@@ -145,6 +148,13 @@ export default function TeacherCsvImport({ onImport }: Props) {
           continue;
         }
 
+        const perMinuteSalaryRaw = perMinuteSalaryIdx !== -1 ? cols[perMinuteSalaryIdx]?.trim() || "0" : "0";
+        const perMinuteSalary = Number(perMinuteSalaryRaw);
+        if (Number.isNaN(perMinuteSalary) || perMinuteSalary < 0) {
+          rowErrors.push(`Row ${i + 1}: Invalid per minute salary "${perMinuteSalaryRaw}", skipped.`);
+          continue;
+        }
+
         teachers.push({
           name,
           contact: contactIdx !== -1 ? cols[contactIdx]?.trim() || "" : "",
@@ -152,6 +162,7 @@ export default function TeacherCsvImport({ onImport }: Props) {
           joiningDate,
           status: statusIdx !== -1 && cols[statusIdx]?.trim().toLowerCase() === "inactive" ? "inactive" : "active",
           monthlySalary,
+          perMinuteSalary,
         });
       }
 
@@ -162,19 +173,19 @@ export default function TeacherCsvImport({ onImport }: Props) {
   };
 
   const handleImport = async () => {
-    setImporting(true);
-    const err = await onImport(parsed);
-    setImporting(false);
-    if (!err) {
-      setDone(true);
-      setParsed([]);
-    } else {
-      setErrors((prev) => [...prev, `Import error: ${err.message ?? "Unknown error"}`]);
-    }
+    if (importingRef.current) return;
+    importingRef.current = true; setImporting(true);
+    try {
+      const err = await onImport(parsed);
+      if (err) { setErrors(prev => [...prev, `Import error: ${err.message || "Import was not completed"}`]); return; }
+      setDone(true); setParsed([]);
+    } catch (error: any) {
+      setErrors(prev => [...prev, `Import error: ${error?.message || "Import was not completed"}`]);
+    } finally { importingRef.current = false; setImporting(false); }
   };
 
   return (
-    <Dialog open={open} onOpenChange={(nextOpen) => { setOpen(nextOpen); if (!nextOpen) reset(); }}>
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (importingRef.current) return; setOpen(nextOpen); if (!nextOpen) reset(); }}>
       <DialogTrigger asChild>
         <Button size="sm" variant="outline">
           <Upload className="h-4 w-4 mr-1" /> Import CSV
@@ -187,7 +198,7 @@ export default function TeacherCsvImport({ onImport }: Props) {
         <div className="space-y-4 pt-2">
           <div className="flex items-center justify-between gap-3">
             <p className="text-sm text-muted-foreground">
-              Required: <strong>Name</strong>. Optional: Contact, CNIC, Monthly Salary, Joining Date, Status.
+              Required: <strong>Name</strong>. Optional: Contact, CNIC, Monthly Salary, Per Minute Salary, Joining Date, Status.
             </p>
             <Button size="sm" variant="ghost" onClick={downloadTemplate}>
               <Download className="h-4 w-4 mr-1" /> Template
@@ -230,6 +241,7 @@ export default function TeacherCsvImport({ onImport }: Props) {
                       <TableHead>Contact</TableHead>
                       <TableHead>CNIC</TableHead>
                       <TableHead>Salary</TableHead>
+                      <TableHead>Per Min.</TableHead>
                       <TableHead>Status</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -240,6 +252,7 @@ export default function TeacherCsvImport({ onImport }: Props) {
                         <TableCell>{teacher.contact || "-"}</TableCell>
                         <TableCell>{teacher.cnic || "-"}</TableCell>
                         <TableCell>{formatPKR(teacher.monthlySalary)}</TableCell>
+                        <TableCell>{teacher.perMinuteSalary > 0 ? formatPKR(teacher.perMinuteSalary) : "-"}</TableCell>
                         <TableCell>{teacher.status}</TableCell>
                       </TableRow>
                     ))}

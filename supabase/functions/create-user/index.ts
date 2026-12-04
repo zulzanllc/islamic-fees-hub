@@ -6,10 +6,20 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
-type AccessLevel = "admin" | "both_edit" | "both_view" | "students_only" | "teachers_only";
+type AccessLevel = "admin" | "both_edit" | "both_view" | "students_only" | "teachers_only" | "students_view" | "cashbook_only";
 
 function getAccessPermissions(accessLevel: AccessLevel) {
   switch (accessLevel) {
+    case "cashbook_only":
+      return {
+        can_view_students: false, can_edit_students: false, can_edit_fees: false,
+        can_view_teachers: false, can_edit_teachers: false, can_edit_salaries: false,
+      };
+    case "students_view":
+      return {
+        can_view_students: true, can_edit_students: false, can_edit_fees: false,
+        can_view_teachers: false, can_edit_teachers: false, can_edit_salaries: false,
+      };
     case "admin":
       return {
         can_view_students: true,
@@ -59,7 +69,7 @@ function getAccessPermissions(accessLevel: AccessLevel) {
 }
 
 function isAccessLevel(value: unknown): value is AccessLevel {
-  return value === "admin" || value === "both_edit" || value === "both_view" || value === "students_only" || value === "teachers_only";
+  return value === "admin" || value === "both_edit" || value === "both_view" || value === "students_only" || value === "teachers_only" || value === "students_view" || value === "cashbook_only";
 }
 
 serve(async (req) => {
@@ -115,8 +125,15 @@ serve(async (req) => {
     }
 
     const { email, password, role, accessLevel } = await req.json();
-    const selectedAccessLevel: AccessLevel = isAccessLevel(accessLevel) ? accessLevel : "students_only";
-    const selectedRole = selectedAccessLevel === "admin" || role === "admin" ? "admin" : role === "manager" ? "manager" : "user";
+    if (accessLevel !== undefined && !isAccessLevel(accessLevel)) {
+      return new Response(JSON.stringify({ error: "Invalid access level" }), {
+        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const selectedAccessLevel: AccessLevel = accessLevel ?? "students_only";
+    const selectedRole = accessLevel !== undefined
+      ? selectedAccessLevel === "admin" ? "admin" : "user"
+      : role === "admin" ? "admin" : role === "manager" ? "manager" : "user";
 
     if (!email || !password) {
       return new Response(JSON.stringify({ error: "Email and password are required" }), {
@@ -159,9 +176,10 @@ serve(async (req) => {
       .upsert({
         user_id: newUser.user.id,
         ...getAccessPermissions(selectedAccessLevel),
+        can_manage_cashbook: selectedAccessLevel === "cashbook_only",
         can_manage_roles: selectedAccessLevel === "admin" || selectedRole === "admin",
         updated_at: new Date().toISOString(),
-      });
+      }, { onConflict: "user_id" });
 
     if (permissionError) {
       console.error("Could not save user permissions", permissionError.message);

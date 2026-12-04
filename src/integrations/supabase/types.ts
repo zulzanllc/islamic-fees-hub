@@ -126,6 +126,7 @@ export type Database = {
           enrollment_date: string
           guardian_name: string
           id: string
+          imported_at: string | null
           leaving_date: string | null
           monthly_fee: number
           name: string
@@ -139,6 +140,7 @@ export type Database = {
           enrollment_date?: string
           guardian_name?: string
           id?: string
+          imported_at?: string | null
           leaving_date?: string | null
           monthly_fee?: number
           name: string
@@ -152,6 +154,7 @@ export type Database = {
           enrollment_date?: string
           guardian_name?: string
           id?: string
+          imported_at?: string | null
           leaving_date?: string | null
           monthly_fee?: number
           name?: string
@@ -256,6 +259,7 @@ export type Database = {
       }
       teacher_salaries: {
         Row: {
+          attendance_deduction: number
           base_salary: number
           created_at: string
           custom_amount: number
@@ -268,9 +272,11 @@ export type Database = {
           other_deduction: number
           payment_mode: string
           receipt_url: string
+          short_minutes: number
           teacher_id: string
         }
         Insert: {
+          attendance_deduction?: number
           base_salary?: number
           created_at?: string
           custom_amount?: number
@@ -283,9 +289,11 @@ export type Database = {
           other_deduction?: number
           payment_mode?: string
           receipt_url?: string
+          short_minutes?: number
           teacher_id: string
         }
         Update: {
+          attendance_deduction?: number
           base_salary?: number
           created_at?: string
           custom_amount?: number
@@ -298,11 +306,53 @@ export type Database = {
           other_deduction?: number
           payment_mode?: string
           receipt_url?: string
+          short_minutes?: number
           teacher_id?: string
         }
         Relationships: [
           {
             foreignKeyName: "teacher_salaries_teacher_id_fkey"
+            columns: ["teacher_id"]
+            isOneToOne: false
+            referencedRelation: "teachers"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      teacher_short_hours: {
+        Row: {
+          created_at: string
+          deduction_amount: number
+          id: string
+          month: string
+          notes: string
+          short_minutes: number
+          teacher_id: string
+          updated_at: string
+        }
+        Insert: {
+          created_at?: string
+          deduction_amount?: number
+          id?: string
+          month: string
+          notes?: string
+          short_minutes?: number
+          teacher_id: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          deduction_amount?: number
+          id?: string
+          month?: string
+          notes?: string
+          short_minutes?: number
+          teacher_id?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "teacher_short_hours_teacher_id_fkey"
             columns: ["teacher_id"]
             isOneToOne: false
             referencedRelation: "teachers"
@@ -319,6 +369,7 @@ export type Database = {
           joining_date: string
           monthly_salary: number
           name: string
+          per_minute_salary: number
           status: string
         }
         Insert: {
@@ -329,6 +380,7 @@ export type Database = {
           joining_date?: string
           monthly_salary?: number
           name: string
+          per_minute_salary?: number
           status?: string
         }
         Update: {
@@ -339,6 +391,7 @@ export type Database = {
           joining_date?: string
           monthly_salary?: number
           name?: string
+          per_minute_salary?: number
           status?: string
         }
         Relationships: []
@@ -402,6 +455,7 @@ export type Database = {
       }
       user_permissions: {
         Row: {
+          can_manage_cashbook: boolean
           can_edit_students: boolean
           can_edit_fees: boolean
           can_edit_teachers: boolean
@@ -415,6 +469,7 @@ export type Database = {
           user_id: string
         }
         Insert: {
+          can_manage_cashbook?: boolean
           can_edit_students?: boolean
           can_edit_fees?: boolean
           can_edit_teachers?: boolean
@@ -428,6 +483,7 @@ export type Database = {
           user_id: string
         }
         Update: {
+          can_manage_cashbook?: boolean
           can_edit_students?: boolean
           can_edit_fees?: boolean
           can_edit_teachers?: boolean

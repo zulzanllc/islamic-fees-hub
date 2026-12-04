@@ -4,6 +4,10 @@ import { supabase } from "@/integrations/supabase/client";
 import { writeAppLog } from "@/lib/appLogger";
 
 export interface UserPermissions {
+  canViewReportCards?: boolean;
+  canEditReportCards?: boolean;
+  canPublishReportCards?: boolean;
+  canManageReportSettings?: boolean;
   canViewStudents: boolean;
   canEditStudents: boolean;
   canEditFees: boolean;
@@ -13,6 +17,7 @@ export interface UserPermissions {
   canEditSalaries: boolean;
   canPaySalaries: boolean;
   canManageRoles: boolean;
+  canManageCashBook?: boolean;
 }
 
 interface AuthContextType {
@@ -22,6 +27,7 @@ interface AuthContextType {
   userRole: "admin" | "manager" | "user" | null;
   permissions: UserPermissions;
   loading: boolean;
+  permissionError?: string | null;
   signIn: (email: string, password: string) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
 }
@@ -38,6 +44,7 @@ const emptyPermissions: UserPermissions = {
   canEditSalaries: false,
   canPaySalaries: false,
   canManageRoles: false,
+  canManageCashBook: false,
 };
 
 const permissionsFromRole = (role: "admin" | "manager" | "user" | null): UserPermissions => {
@@ -52,6 +59,11 @@ const permissionsFromRole = (role: "admin" | "manager" | "user" | null): UserPer
       canEditSalaries: true,
       canPaySalaries: true,
       canManageRoles: true,
+      canManageCashBook: true,
+      canViewReportCards: true,
+      canEditReportCards: true,
+      canPublishReportCards: true,
+      canManageReportSettings: true,
     };
   }
   if (role === "manager") {
@@ -89,6 +101,7 @@ const normalizePermissions = (permissions: UserPermissions): UserPermissions => 
 
   return {
     ...permissions,
+    canManageCashBook: permissions.canManageRoles || permissions.canManageCashBook === true,
     canEditFees: permissions.canManageRoles || (canManageBoth && permissions.canEditFees),
     canEditSalaries: permissions.canManageRoles || (canManageBoth && permissions.canEditSalaries),
     canCollectFees:
@@ -109,31 +122,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [userRole, setUserRole] = useState<"admin" | "manager" | "user" | null>(null);
   const [permissions, setPermissions] = useState<UserPermissions>(emptyPermissions);
   const [loading, setLoading] = useState(true);
+  const [permissionError, setPermissionError] = useState<string | null>(null);
 
   useEffect(() => {
     let isMounted = true;
+    let accessRequest = 0;
+    let authEventSeen = false;
+    let accessUserId: string | null = null;
 
-    const checkUserRole = async (userId: string) => {
+    const checkUserRole = async (userId: string, request: number, retry = true) => {
+      const isCurrent = () => isMounted && request === accessRequest;
+      let retryScheduled = false;
       try {
-        const { data } = await supabase
+        const { data, error: roleError } = await supabase
           .from("user_roles")
           .select("role")
           .eq("user_id", userId)
           .order("role");
-        if (isMounted && data && data.length > 0) {
+        if (roleError) throw roleError;
+        if (!isCurrent()) return;
+        if (data && data.length > 0) {
           const roles = data.map((r) => r.role);
           const nextRole = roles.includes("admin") ? "admin" : roles.includes("manager") ? "manager" : "user";
           const nextIsAdmin = roles.includes("admin");
-          setIsAdmin(nextIsAdmin);
-          setUserRole(nextRole);
-
-          const { data: permissionData } = await supabase
+          const { data: permissionData, error: permissionError } = await supabase
             .from("user_permissions")
             .select("*")
             .eq("user_id", userId)
             .maybeSingle();
+          if (permissionError) throw permissionError;
 
-          if (!isMounted) return;
+          if (!isCurrent()) return;
+          setIsAdmin(nextIsAdmin);
+          setUserRole(nextRole);
           if (nextIsAdmin) {
             setPermissions(permissionsFromRole("admin"));
           } else if (permissionData) {
@@ -147,78 +168,117 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               canEditSalaries: permissionData.can_edit_salaries ?? permissionData.can_edit_teachers,
               canPaySalaries: false,
               canManageRoles: permissionData.can_manage_roles,
+              canManageCashBook: permissionData.can_manage_cashbook ?? false,
+              canViewReportCards: (permissionData as any).can_view_report_cards ?? false,
+              canEditReportCards: (permissionData as any).can_edit_report_cards ?? false,
+              canPublishReportCards: (permissionData as any).can_publish_report_cards ?? false,
+              canManageReportSettings: (permissionData as any).can_manage_report_settings ?? false,
             }));
           } else {
             setPermissions(permissionsFromRole(nextRole));
           }
-        } else if (isMounted) {
+        } else if (isCurrent()) {
           setIsAdmin(false);
           setUserRole("user");
           setPermissions(permissionsFromRole("user"));
         }
-      } catch {
-        if (isMounted) {
+        if (isCurrent()) setPermissionError(null);
+      } catch (error) {
+        if (isCurrent()) {
+          const message = error && typeof error === "object" && "message" in error
+            ? String(error.message) : "Could not load account permissions.";
+          // PostgREST can return an AbortError as a message instead of throwing it.
+          const aborted = (error && typeof error === "object" && "name" in error && error.name === "AbortError")
+            || /^AbortError\b/.test(message);
+          if (retry && aborted) {
+            retryScheduled = true;
+            setTimeout(() => {
+              if (isCurrent()) void checkUserRole(userId, request, false);
+            }, 300);
+            return;
+          }
           setIsAdmin(false);
           setUserRole("user");
-          setPermissions(permissionsFromRole("user"));
+          setPermissions(emptyPermissions);
+          setPermissionError(message);
         }
+      } finally {
+        if (!retryScheduled && isCurrent()) setLoading(false);
       }
     };
 
-    // Listener for ONGOING auth changes (does NOT control isLoading)
+    // Hold protected routes until the latest session's permissions are resolved.
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       (event, session) => {
         if (!isMounted) return;
+        authEventSeen = true;
+        const nextUserId = session?.user.id ?? null;
+        const sameUser = nextUserId !== null && nextUserId === accessUserId;
+        accessUserId = nextUserId;
+        const request = ++accessRequest;
         setSession(session);
         setUser(session?.user ?? null);
-
-        if (event === "SIGNED_IN" && session?.user) {
-          void writeAppLog({
-            source: "auth",
-            action: "sign_in",
-            entityType: "auth_user",
-            entityId: session.user.id,
-            actorEmail: session.user.email ?? null,
-            message: "User signed in",
-          });
-        }
-
-        if (event === "SIGNED_OUT") {
-          void writeAppLog({
-            source: "auth",
-            action: "sign_out",
-            entityType: "auth_user",
-            message: "User signed out",
-          });
-        }
-
-        if (session?.user) {
-          setTimeout(() => checkUserRole(session.user.id), 0);
-        } else {
-          setIsAdmin(false);
-          setUserRole(null);
+        // Focus and token-refresh events for this user must not unmount active pages.
+        // Refresh permissions in the background while retaining the current screen.
+        if (!sameUser) {
+          setPermissionError(null);
           setPermissions(emptyPermissions);
+          setUserRole(null);
+          setIsAdmin(false);
+          setLoading(Boolean(session?.user));
         }
+
+        // Logging also calls Supabase Auth, so start it after the auth callback returns.
+        setTimeout(() => {
+          if (event === "SIGNED_IN" && session?.user && !sameUser) {
+            void writeAppLog({
+              source: "auth",
+              action: "sign_in",
+              entityType: "auth_user",
+              entityId: session.user.id,
+              actorEmail: session.user.email ?? null,
+              message: "User signed in",
+            });
+          }
+
+          if (event === "SIGNED_OUT") {
+            void writeAppLog({
+              source: "auth",
+              action: "sign_out",
+              entityType: "auth_user",
+              message: "User signed out",
+            });
+          }
+
+          if (session?.user && isMounted && request === accessRequest) {
+            void checkUserRole(session.user.id, request);
+          }
+        }, 0);
       }
     );
 
-    // INITIAL load (controls isLoading)
+    // A newer auth event takes precedence over a late initial session response.
     const initializeAuth = async () => {
       try {
         const { data: { session } } = await supabase.auth.getSession();
-        if (!isMounted) return;
+        if (!isMounted || authEventSeen) return;
 
         setSession(session);
         setUser(session?.user ?? null);
+        accessUserId = session?.user.id ?? null;
 
         if (session?.user) {
-          await checkUserRole(session.user.id);
+          await checkUserRole(session.user.id, ++accessRequest);
         } else {
           setUserRole(null);
           setPermissions(emptyPermissions);
+          setLoading(false);
         }
-      } finally {
-        if (isMounted) setLoading(false);
+      } catch {
+        if (isMounted && !authEventSeen) {
+          setPermissionError("Could not read your sign-in session. Please reload and try again.");
+          setLoading(false);
+        }
       }
     };
 
@@ -260,10 +320,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setIsAdmin(false);
     setUserRole(null);
     setPermissions(emptyPermissions);
+    setPermissionError(null);
   };
 
   return (
-    <AuthContext.Provider value={{ session, user, isAdmin, userRole, permissions, loading, signIn, signOut }}>
+    <AuthContext.Provider value={{ session, user, isAdmin, userRole, permissions, loading, permissionError, signIn, signOut }}>
       {children}
     </AuthContext.Provider>
   );

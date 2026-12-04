@@ -1,3 +1,5 @@
+import { formatPortalDate } from "@/lib/formatDate";
+import { DateInput } from "@/components/DateInput";
 import { useEffect, useMemo, useState } from "react";
 import { useStudents, usePayments, useFeeStructures } from "@/store/useStore";
 import { useAuth } from "@/hooks/useAuth";
@@ -50,10 +52,14 @@ import { getStudentMonthlyFee } from "@/lib/studentFees";
 import { getPaymentTotalAmount, getStudentPendingFeeBalance } from "@/lib/studentPendingFees";
 import { toast } from "sonner";
 import ProofUpload from "@/components/ProofUpload";
+import { usePaymentSubmission } from "@/hooks/usePaymentSubmission";
 
 export default function Payments() {
   const { students } = useStudents();
   const { payments, addPayment, updatePayment, deletePayment } = usePayments();
+  const submission = usePaymentSubmission(addPayment);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const saving = submission.saving || savingEdit;
   const { fees } = useFeeStructures();
   const { user, permissions } = useAuth();
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -61,10 +67,13 @@ export default function Payments() {
   const [filterFeeType, setFilterFeeType] = useState("all");
   const [filterMonth, setFilterMonth] = useState("all");
   const [filterMode, setFilterMode] = useState("all");
+  const [filterCollector, setFilterCollector] = useState("all");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const invalidDateRange = Boolean(startDate && endDate && startDate > endDate);
   const [searchReceipt, setSearchReceipt] = useState("");
   const [searchStudentName, setSearchStudentName] = useState("");
   const [studentSearch, setStudentSearch] = useState("");
-  const canViewAllPaymentRecords = permissions.canManageRoles;
 
   const currentMonth = format(new Date(), "yyyy-MM");
   const [form, setForm] = useState({
@@ -95,7 +104,7 @@ export default function Payments() {
     const thisMonth = new Date();
     const currentMonthStart = new Date(thisMonth.getFullYear(), thisMonth.getMonth(), 1);
     const leavingDate = selectedStudent.leavingDate
-      ? new Date(`${selectedStudent.leavingDate}T00:00:00`)
+      ? new Date(`${formatPortalDate(selectedStudent.leavingDate)}T00:00:00`)
       : null;
     const feeEndMonth =
       leavingDate && !Number.isNaN(leavingDate.getTime()) && leavingDate < currentMonthStart
@@ -151,7 +160,7 @@ export default function Payments() {
   const monthlyAmountLocked = form.feeType === "tuition";
   const pendingPaymentMessage =
     form.feeType === "tuition" && selectedStudent
-      ? `Monthly fee must be paid in full. Pending fee balance can be paid partially: ${formatPKR(availablePendingFeeBalance)} remaining.`
+      ? `Monthly fee must be paid in full. Pending fee balance can be paid partially: ${formatPKR(standalonePendingFeeBalance)} remaining.`
       : "";
   const expectedAmount =
     selectedStudent
@@ -200,6 +209,8 @@ export default function Payments() {
   };
 
   const handleSubmit = async () => {
+    if (submission.busy.current || savingEdit) return;
+    if (editingPaymentId ? !permissions.canManageRoles : !permissions.canCollectFees) return;
     const totalPaymentAmount = form.amountPaid + form.pendingFeePaid;
     if (!form.studentId || totalPaymentAmount <= 0) return;
     if (form.feeType === "tuition" && availableSelectedMonthTuitionPending > 0 && form.amountPaid !== availableSelectedMonthTuitionPending) {
@@ -214,22 +225,28 @@ export default function Payments() {
       toast.error("Please upload payment proof for online payment");
       return;
     }
-    if (editingPaymentId) {
-      await updatePayment(editingPaymentId, {
-        ...form,
-      });
-    } else {
-      await addPayment({
-        ...form,
-        collectedBy: user?.id ?? null,
-        collectedByEmail: user?.email ?? null,
-      });
+    try {
+      if (editingPaymentId) {
+        setSavingEdit(true);
+        const error = await updatePayment(editingPaymentId, { ...form });
+        if (error) throw error;
+      } else {
+        const saved = await submission.submit({
+          ...form, collectedBy: user?.id ?? null, collectedByEmail: user?.email ?? null,
+        });
+        if (!saved) return;
+      }
+      resetForm();
+      setDialogOpen(false);
+    } catch (error) {
+      toast.error(error && typeof error === "object" && "message" in error ? String(error.message) : "Payment was not confirmed. Please retry.");
+    } finally {
+      setSavingEdit(false);
     }
-    resetForm();
-    setDialogOpen(false);
   };
 
   const startEditPayment = (paymentId: string) => {
+    if (!permissions.canManageRoles) return;
     const payment = payments.find((p) => p.id === paymentId);
     if (!payment) return;
     setEditingPaymentId(payment.id);
@@ -249,6 +266,7 @@ export default function Payments() {
   };
 
   const handleDeletePayment = async (paymentId: string) => {
+    if (!permissions.canManageRoles) return;
     const error = await deletePayment(paymentId);
     if (error) {
       toast.error("Failed to delete payment");
@@ -264,6 +282,10 @@ export default function Payments() {
     (mode || "cash")
       .replace(/_/g, " ")
       .replace(/\b\w/g, (char) => char.toUpperCase());
+  const getCollectorEmail = (payment: { collectedBy: string | null; collectedByEmail?: string | null }) =>
+    payment.collectedByEmail ||
+    (payment.collectedBy === user?.id ? user?.email : null) ||
+    "";
   const filteredStudentsForSelect = students
     .filter((student) => {
       const query = studentSearch.trim().toLowerCase();
@@ -322,7 +344,7 @@ export default function Payments() {
           <div class="section">
             <div class="section-title">Payment Details</div>
             <div class="row"><span class="label">Receipt #</span><span class="value">${payment.receiptNumber}</span></div>
-            <div class="row"><span class="label">Payment Date</span><span class="value">${payment.date}</span></div>
+            <div class="row"><span class="label">Payment Date</span><span class="value">${formatPortalDate(payment.date)}</span></div>
             <div class="row"><span class="label">Payment Mode</span><span class="value">${formatPaymentMode(payment.paymentMode)}</span></div>
             <div class="row"><span class="label">Fee Type</span><span class="value" style="text-transform:capitalize">${payment.feeType}</span></div>
             ${payment.notes ? `<div class="row"><span class="label">Notes</span><span class="value">${payment.notes}</span></div>` : ""}
@@ -336,7 +358,7 @@ export default function Payments() {
           </div>
           <div class="footer">
             Thank you for your payment. May Allah bless you.<br/>
-            Generated on ${new Date().toLocaleDateString()}
+            Generated on ${formatPortalDate(new Date())}
           </div>
         </body>
       </html>
@@ -345,12 +367,22 @@ export default function Payments() {
     printWindow.print();
   };
 
+  const collectorOptions = useMemo(() => {
+    const collectors = new Map<string, string>();
+    payments.forEach((payment) => {
+      const email = getCollectorEmail(payment);
+      if (!email) return;
+      collectors.set(email.toLowerCase(), email);
+    });
+    return Array.from(collectors.values()).sort((a, b) => a.localeCompare(b));
+  }, [payments, user?.email, user?.id]);
+
   const visiblePayments = useMemo(
     () =>
-      canViewAllPaymentRecords
+      filterCollector === "all"
         ? payments
-        : payments.filter((payment) => payment.collectedBy === user?.id),
-    [payments, canViewAllPaymentRecords, user?.id]
+        : payments.filter((payment) => getCollectorEmail(payment).toLowerCase() === filterCollector.toLowerCase()),
+    [payments, filterCollector, user?.email, user?.id]
   );
 
   const sortedPayments = [...visiblePayments].sort(
@@ -358,6 +390,9 @@ export default function Payments() {
   );
 
   const filteredPayments = sortedPayments.filter((p) => {
+    if (invalidDateRange) return false;
+    if (startDate && p.date < startDate) return false;
+    if (endDate && p.date > endDate) return false;
     if (searchReceipt && !p.receiptNumber.toLowerCase().includes(searchReceipt.toLowerCase())) return false;
     if (searchStudentName && !getStudentName(p.studentId).toLowerCase().includes(searchStudentName.toLowerCase())) return false;
     if (filterFeeType !== "all" && p.feeType !== filterFeeType) return false;
@@ -384,9 +419,10 @@ export default function Payments() {
           <Button
             size="sm"
             variant="outline"
+            disabled={invalidDateRange}
             onClick={() => {
               const headers = ["S.No", "Date", "Fee Month", "Student", "Fee Type", "Monthly/Fee Amount", "Pending Fee Paid", "Total Amount", "Receipt #", "Notes"];
-              const rows = sortedPayments.map((p, index) => [
+              const rows = filteredPayments.map((p, index) => [
                 String(index + 1),
                 p.date,
                 p.feeMonth,
@@ -403,7 +439,7 @@ export default function Payments() {
           >
             <Download className="h-4 w-4 mr-1" /> Export CSV
           </Button>
-        <Dialog open={dialogOpen} onOpenChange={(open) => { setDialogOpen(open); if (!open) resetForm(); }}>
+        <Dialog open={dialogOpen} onOpenChange={(open) => { if (submission.busy.current || savingEdit) return; setDialogOpen(open); if (!open) resetForm(); }}>
           {permissions.canCollectFees && (
             <DialogTrigger asChild>
               <Button size="sm">
@@ -415,7 +451,7 @@ export default function Payments() {
             <DialogHeader>
               <DialogTitle>{editingPaymentId ? "Edit Payment" : "Record Payment"}</DialogTitle>
             </DialogHeader>
-            <div className="space-y-4 pt-2">
+            <fieldset disabled={saving} className="min-w-0 space-y-4 pt-2">
               <div>
                 <Label>Student *</Label>
                 <div className="relative mb-2">
@@ -443,7 +479,7 @@ export default function Payments() {
                     ) : (
                       filteredStudentsForSelect.map((s) => (
                         <SelectItem key={s.id} value={s.id}>
-                          {s.name} ({s.classGrade}){s.studentCode ? ` - ${s.studentCode}` : ""}{s.leavingDate ? ` - Left ${s.leavingDate}` : ""}
+                          {s.name} ({s.classGrade}){s.studentCode ? ` - ${s.studentCode}` : ""}{s.leavingDate ? ` - Left ${formatPortalDate(s.leavingDate)}` : ""}
                         </SelectItem>
                       ))
                     )}
@@ -512,7 +548,7 @@ export default function Payments() {
                     placeholder="0"
                   />
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Remaining standalone pending fee: {formatPKR(availablePendingFeeBalance)}
+                    Remaining standalone pending fee: {formatPKR(standalonePendingFeeBalance)}
                   </p>
                 </div>
               )}
@@ -534,8 +570,7 @@ export default function Payments() {
               </div>
               <div>
                 <Label>Payment Date</Label>
-                <Input
-                  type="date"
+                <DateInput
                   value={form.date}
                   onChange={(e) => setForm({ ...form, date: e.target.value })}
                 />
@@ -572,10 +607,10 @@ export default function Payments() {
                   placeholder="Optional notes"
                 />
               </div>
-              <Button onClick={handleSubmit} className="w-full">
-                {editingPaymentId ? "Update Payment" : "Record Payment"}
+              <Button onClick={handleSubmit} disabled={saving} className="w-full">
+                {saving ? "Saving..." : editingPaymentId ? "Update Payment" : "Record Payment"}
               </Button>
-            </div>
+            </fieldset>
           </DialogContent>
         </Dialog>
         </div>
@@ -598,35 +633,49 @@ export default function Payments() {
 
       <Card>
         <CardContent className="pt-4">
-          <div className="flex flex-wrap items-center gap-3 mb-4">
-            <div className="relative">
+          <div className="mb-4 space-y-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-6">
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="payments-receipt-search" className="text-xs text-muted-foreground">Receipt number</Label>
+              <div className="relative">
               <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
               <Input
+                id="payments-receipt-search"
                 placeholder="Search Receipt #"
                 value={searchReceipt}
                 onChange={(e) => setSearchReceipt(e.target.value)}
-                className="pl-8 w-[180px]"
+                className="w-full pl-8"
               />
+              </div>
             </div>
-            <div className="relative">
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="payments-student-search" className="text-xs text-muted-foreground">Student name</Label>
+              <div className="relative">
               <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
               <Input
+                id="payments-student-search"
                 placeholder="Search student name"
                 value={searchStudentName}
                 onChange={(e) => setSearchStudentName(e.target.value)}
-                className="pl-8 w-[210px]"
+                className="w-full pl-8"
               />
+              </div>
             </div>
+            <div className="min-w-0 space-y-2">
+            <Label htmlFor="payments-type-filter" className="text-xs text-muted-foreground">Fee type</Label>
             <Select value={filterFeeType} onValueChange={setFilterFeeType}>
-              <SelectTrigger className="w-[140px]"><SelectValue placeholder="Fee Type" /></SelectTrigger>
+              <SelectTrigger id="payments-type-filter" className="w-full"><SelectValue placeholder="Fee Type" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Types</SelectItem>
                 <SelectItem value="tuition">Tuition</SelectItem>
                 <SelectItem value="registration">Registration</SelectItem>
               </SelectContent>
             </Select>
+            </div>
+            <div className="min-w-0 space-y-2">
+            <Label htmlFor="payments-month-filter" className="text-xs text-muted-foreground">Fee month</Label>
             <Select value={filterMonth} onValueChange={setFilterMonth}>
-              <SelectTrigger className="w-[160px]"><SelectValue placeholder="Fee Month" /></SelectTrigger>
+              <SelectTrigger id="payments-month-filter" className="w-full"><SelectValue placeholder="Fee Month" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Months</SelectItem>
                 {paymentMonths.map((m) => (
@@ -634,8 +683,11 @@ export default function Payments() {
                 ))}
               </SelectContent>
             </Select>
+            </div>
+            <div className="min-w-0 space-y-2">
+            <Label htmlFor="payments-mode-filter" className="text-xs text-muted-foreground">Payment mode</Label>
             <Select value={filterMode} onValueChange={setFilterMode}>
-              <SelectTrigger className="w-[150px]"><SelectValue placeholder="Mode" /></SelectTrigger>
+              <SelectTrigger id="payments-mode-filter" className="w-full"><SelectValue placeholder="Mode" /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Modes</SelectItem>
                 <SelectItem value="cash">Cash</SelectItem>
@@ -644,13 +696,61 @@ export default function Payments() {
                 <SelectItem value="cheque">Cheque</SelectItem>
               </SelectContent>
             </Select>
-            {(searchReceipt || searchStudentName || filterFeeType !== "all" || filterMonth !== "all" || filterMode !== "all") && (
-              <Button variant="ghost" size="sm" onClick={() => { setSearchReceipt(""); setSearchStudentName(""); setFilterFeeType("all"); setFilterMonth("all"); setFilterMode("all"); }}>
+            </div>
+            <div className="min-w-0 space-y-2">
+            <Label htmlFor="payments-collector-filter" className="text-xs text-muted-foreground">Collected by</Label>
+            <Select value={filterCollector} onValueChange={setFilterCollector}>
+              <SelectTrigger id="payments-collector-filter" className="w-full"><SelectValue placeholder="Collected By" /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Collectors</SelectItem>
+                {collectorOptions.length === 0 ? (
+                  <div className="px-2 py-3 text-sm text-muted-foreground">No collectors found.</div>
+                ) : (
+                  collectorOptions.map((collector) => (
+                    <SelectItem key={collector} value={collector}>
+                      {collector}
+                    </SelectItem>
+                  ))
+                )}
+              </SelectContent>
+            </Select>
+            </div>
+            </div>
+            <div className="flex flex-col gap-4 border-t pt-4 sm:flex-row sm:items-end sm:justify-between">
+            <fieldset className="min-w-0 w-full space-y-2 sm:max-w-md">
+              <legend className="text-xs font-medium text-muted-foreground">Payment date range</legend>
+              <div className="grid grid-cols-2 gap-3">
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="payments-start-date" className="text-xs">From</Label>
+              <DateInput id="payments-start-date" value={startDate}
+                aria-label="Start Date (payment date)"
+                onValueChange={(date) => setStartDate(date)}
+                aria-invalid={invalidDateRange}
+                aria-describedby={invalidDateRange ? "payments-date-error" : undefined}
+                className="min-w-0 w-full" />
+            </div>
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="payments-end-date" className="text-xs">To</Label>
+              <DateInput id="payments-end-date" value={endDate}
+                aria-label="End Date (payment date)"
+                onValueChange={(date) => setEndDate(date)}
+                aria-invalid={invalidDateRange}
+                aria-describedby={invalidDateRange ? "payments-date-error" : undefined}
+                className="min-w-0 w-full" />
+            </div>
+              </div>
+            </fieldset>
+            <div className="flex items-center justify-between gap-3 sm:justify-end">
+            {(searchReceipt || searchStudentName || filterFeeType !== "all" || filterMonth !== "all" || filterMode !== "all" || filterCollector !== "all" || startDate || endDate) && (
+              <Button variant="ghost" size="sm" onClick={() => { setSearchReceipt(""); setSearchStudentName(""); setFilterFeeType("all"); setFilterMonth("all"); setFilterMode("all"); setFilterCollector("all"); setStartDate(""); setEndDate(""); }}>
                 Clear Filters
               </Button>
             )}
-            <span className="text-xs text-muted-foreground ml-auto">{filteredPayments.length} record(s)</span>
+            <span className="whitespace-nowrap rounded-full bg-muted px-3 py-1.5 text-xs font-medium text-muted-foreground">{filteredPayments.length} record(s)</span>
+            </div>
+            </div>
           </div>
+          {invalidDateRange && <p id="payments-date-error" role="alert" className="mb-4 text-sm text-destructive">End date must be on or after start date.</p>}
           <Table>
             <TableHeader>
               <TableRow>
@@ -680,7 +780,7 @@ export default function Payments() {
                 filteredPayments.map((p, index) => (
                   <TableRow key={p.id}>
                     <TableCell className="text-xs text-muted-foreground font-mono">{index + 1}</TableCell>
-                    <TableCell>{p.date}</TableCell>
+                    <TableCell>{formatPortalDate(p.date)}</TableCell>
                     <TableCell>{formatFeeMonth(p.feeMonth)}</TableCell>
                     <TableCell className="font-medium">
                       {getStudentName(p.studentId)}

@@ -1,3 +1,4 @@
+import { formatPortalDate } from "@/lib/formatDate";
 import { useMemo, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -17,6 +18,8 @@ import { getStudentMonthlyFee } from "@/lib/studentFees";
 import { getPaymentTotalAmount, getStudentPendingFeeBalance } from "@/lib/studentPendingFees";
 import { DashboardDateFilter } from "@/components/DashboardDateFilter";
 import { useAuth } from "@/hooks/useAuth";
+import { isStudentViewOnly } from "@/lib/studentViewAccess";
+import { getDashboardCollections } from "@/lib/dashboardCollections";
 import {
   createDefaultDashboardDateFilter,
   getDashboardDateRange,
@@ -36,9 +39,16 @@ export default function Dashboard() {
   const { fees } = useFeeStructures();
   const { user, permissions } = useAuth();
   const [dateFilter, setDateFilter] = useState(createDefaultDashboardDateFilter);
-  const canViewAllPaymentRecords = permissions.canManageRoles;
+  const canViewAllPaymentRecords = permissions.canManageRoles || isStudentViewOnly(permissions);
 
-  const range = useMemo(() => getDashboardDateRange(dateFilter), [dateFilter]);
+  const range = useMemo(
+    () =>
+      getDashboardDateRange(dateFilter, [
+        ...students.map((student) => student.enrollmentDate),
+        ...payments.map((payment) => payment.date),
+      ]),
+    [dateFilter, students, payments]
+  );
   const rangeMonths = useMemo(() => getMonthKeysInRange(range), [range]);
 
   const studentsInRange = useMemo(
@@ -65,9 +75,10 @@ export default function Dashboard() {
   );
 
   const pendingSummary = useMemo(() => {
-    const paidByStudent = new Map<string, number>();
+    const paidByStudentAndMonth = new Map<string, number>();
     tuitionPaymentsForRangeMonths.forEach((payment) => {
-      paidByStudent.set(payment.studentId, (paidByStudent.get(payment.studentId) ?? 0) + payment.amountPaid);
+      const key = `${payment.studentId}:${payment.feeMonth}`;
+      paidByStudentAndMonth.set(key, (paidByStudentAndMonth.get(key) ?? 0) + payment.amountPaid);
     });
 
     let totalExpected = 0;
@@ -75,20 +86,26 @@ export default function Dashboard() {
     let pendingCount = 0;
 
     studentsInRange.forEach((student) => {
-      const expected = rangeMonths.reduce(
-        (sum, month) =>
-          sum +
-          getStudentMonthlyDue(
-            getStudentMonthlyFee(student, fees),
-            student.enrollmentDate,
-            month,
-            student.leavingDate
-          ),
-        0
-      );
-      const standalonePending = getStudentPendingFeeBalance(student, payments);
-      const paid = paidByStudent.get(student.id) ?? 0;
-      const pending = Math.max(0, expected - paid) + standalonePending;
+      const monthlyFee = getStudentMonthlyFee(student, fees);
+      let expected = 0;
+      let monthlyPending = 0;
+
+      rangeMonths.forEach((month) => {
+        const monthExpected = getStudentMonthlyDue(
+          monthlyFee,
+          student.enrollmentDate,
+          month,
+          student.leavingDate
+        );
+        const monthPaid = paidByStudentAndMonth.get(`${student.id}:${month}`) ?? 0;
+        expected += monthExpected;
+        monthlyPending += Math.max(0, monthExpected - monthPaid);
+      });
+
+      const standalonePending = dateFilter.mode === "all"
+        ? getStudentPendingFeeBalance(student, payments)
+        : 0;
+      const pending = monthlyPending + standalonePending;
 
       totalExpected += expected + standalonePending;
       totalPending += pending;
@@ -96,15 +113,9 @@ export default function Dashboard() {
     });
 
     return { totalExpected, totalPending, pendingCount };
-  }, [studentsInRange, rangeMonths, tuitionPaymentsForRangeMonths, fees, payments]);
+  }, [studentsInRange, rangeMonths, tuitionPaymentsForRangeMonths, fees, payments, dateFilter.mode]);
 
-  const totalCollection = paymentsInRange.reduce((s, p) => s + getPaymentTotalAmount(p), 0);
-  const tuitionCollection = paymentsInRange
-    .filter((p) => p.feeType === "tuition")
-    .reduce((s, p) => s + getPaymentTotalAmount(p), 0);
-  const registrationCollection = paymentsInRange
-    .filter((p) => p.feeType === "registration")
-    .reduce((s, p) => s + getPaymentTotalAmount(p), 0);
+  const collections = useMemo(() => getDashboardCollections(paymentsInRange, rangeMonths), [paymentsInRange, rangeMonths]);
 
   const recentPayments = useMemo(
     () => [...paymentsInRange].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()).slice(0, 5),
@@ -124,12 +135,18 @@ export default function Dashboard() {
 
   const studentCards = [
     { title: "Students in Range", value: studentsInRange.length, icon: Users, color: "text-primary" },
-    { title: "Pending Fees", value: `${pendingSummary.pendingCount} student${pendingSummary.pendingCount !== 1 ? "s" : ""}`, icon: AlertCircle, color: "text-destructive" },
-    { title: "Pending Amount", value: formatPKR(pendingSummary.totalPending), icon: CalendarDays, color: "text-destructive" },
+    { title: "Students With Unpaid Fees", value: `${pendingSummary.pendingCount} student${pendingSummary.pendingCount !== 1 ? "s" : ""}`, icon: AlertCircle, color: "text-destructive" },
+    { title: "Unpaid Fees", value: formatPKR(pendingSummary.totalPending), icon: CalendarDays, color: "text-destructive" },
     { title: "Expected Fees", value: formatPKR(pendingSummary.totalExpected), icon: DollarSign, color: "text-primary" },
-    { title: "Collected", value: formatPKR(totalCollection), icon: CreditCard, color: "text-primary" },
-    { title: "Tuition Collected", value: formatPKR(tuitionCollection), icon: DollarSign, color: "text-primary" },
-    { title: "Registration", value: formatPKR(registrationCollection), icon: DollarSign, color: "text-primary" },
+  ];
+  const collectionCards = [
+    { title: "Total Collected", value: collections.total, icon: CreditCard },
+    { title: dateFilter.mode === "month" ? `${range.label} Tuition Collected` : "Selected-Period Tuition Collected", value: collections.selected, icon: DollarSign },
+    { title: "Previous-Month Tuition Collected", value: collections.previous, icon: CalendarDays },
+    { title: "Pending Balance Collected", value: collections.pending, icon: CreditCard },
+    { title: "Registration Collected", value: collections.registration, icon: DollarSign },
+    ...(collections.advance !== 0 ? [{ title: "Advance-Month Tuition Collected", value: collections.advance, icon: CalendarDays }] : []),
+    ...(collections.unassigned !== 0 ? [{ title: "Unassigned-Month Tuition Collected", value: collections.unassigned, icon: CalendarDays }] : []),
   ];
 
   return (
@@ -140,14 +157,14 @@ export default function Dashboard() {
           <p className="text-sm text-muted-foreground">Overview of student fees & collections for {range.label}</p>
         </div>
         <div className="flex flex-col gap-3 xl:flex-row xl:items-end">
-          <DashboardDateFilter value={dateFilter} onChange={setDateFilter} />
+          <DashboardDateFilter value={dateFilter} onChange={setDateFilter} allowAllMonths />
           <div className="flex gap-2">
-            <Button asChild size="sm">
+            {permissions.canEditStudents && <Button asChild size="sm">
               <Link to="/students"><Plus className="h-4 w-4 mr-1" /> Add Student</Link>
-            </Button>
-            <Button asChild size="sm" variant="outline">
+            </Button>}
+            {permissions.canCollectFees && <Button asChild size="sm" variant="outline">
               <Link to="/payments"><CreditCard className="h-4 w-4 mr-1" /> Record Payment</Link>
-            </Button>
+            </Button>}
           </div>
         </div>
       </div>
@@ -163,6 +180,19 @@ export default function Dashboard() {
           </Card>
         ))}
       </div>
+
+      <section className="space-y-3" aria-label="Collections received">
+        <h2 className="text-lg font-semibold">Collections Received ({range.label})</h2>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          {collectionCards.map(card => <Card key={card.title}>
+            <CardHeader className="flex flex-row items-start justify-between gap-2 pb-2">
+              <CardTitle className="min-w-0 break-words text-sm font-medium leading-snug tracking-normal text-muted-foreground">{card.title}</CardTitle>
+              <card.icon className="h-4 w-4 shrink-0 text-primary" />
+            </CardHeader>
+            <CardContent><div className="break-words text-2xl font-bold">{formatPKR(card.value)}</div></CardContent>
+          </Card>)}
+        </div>
+      </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card>
@@ -193,7 +223,7 @@ export default function Dashboard() {
                         <span className="text-xs text-muted-foreground font-mono mr-2">{index + 1}.</span>
                         {getStudentName(p.studentId)}
                       </p>
-                      <p className="text-xs text-muted-foreground capitalize">{p.feeType} · {p.date}</p>
+                      <p className="text-xs text-muted-foreground capitalize">{p.feeType} · {formatPortalDate(p.date)}</p>
                     </div>
                     <span className="text-sm font-semibold text-primary">{formatPKR(getPaymentTotalAmount(p))}</span>
                   </div>

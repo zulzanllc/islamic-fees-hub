@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { DateInput } from "@/components/DateInput";
+import { formatPortalDate, formatPortalDateTime } from "@/lib/formatDate";
+import { useMemo, useState, useRef } from "react";
 import { format, subMonths } from "date-fns";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
@@ -10,7 +12,7 @@ import ProofUpload from "@/components/ProofUpload";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
-import { useTeachers, useTeacherSalarySettings } from "@/store/useTeacherStore";
+import { useTeachers, useTeacherSalarySettings, useTeacherSalaries } from "@/store/useTeacherStore";
 import { useTeacherAdvances, type TeacherAdvance } from "@/store/useTeacherAdvances";
 import { useAuth } from "@/hooks/useAuth";
 import { formatPKR } from "@/lib/currency";
@@ -18,19 +20,23 @@ import { getProratedMonthlyAmount } from "@/lib/proration";
 import { getEffectiveTeacherMonthlySalary } from "@/lib/teacherSalary";
 import { Banknote, Pencil, Plus, Printer, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { isSalaryMonthSettled, suggestAdvanceDeductionMonth } from "@/lib/teacherAdvanceRecovery";
 
 export default function TeacherAdvances() {
   const { teachers } = useTeachers();
-  const { settings } = useTeacherSalarySettings();
+  const { settings, loading: settingsLoading } = useTeacherSalarySettings();
+  const { salaries, loading: salariesLoading } = useTeacherSalaries();
   const { advances, loading, addAdvance, updateAdvance, deleteAdvance } = useTeacherAdvances();
   const { permissions } = useAuth();
   const [open, setOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [filterMonth, setFilterMonth] = useState("all");
+  const [filterMonth, setFilterMonth] = useState(() => format(new Date(), "yyyy-MM"));
   const [teacherSearch, setTeacherSearch] = useState("");
   const [editTeacherSearch, setEditTeacherSearch] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const advanceRequest = useRef<{ id: string; fingerprint: string }>();
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editingAdvanceId, setEditingAdvanceId] = useState<string | null>(null);
   const currentMonth = format(new Date(), "yyyy-MM");
@@ -42,19 +48,22 @@ export default function TeacherAdvances() {
     });
   }, []);
   const [form, setForm] = useState({
+    deductionMonth: "",
+    dateGiven: format(new Date(), "yyyy-MM-dd"),
     teacherId: "",
     amount: 0,
     notes: "",
-    paymentMode: "cash" as "cash" | "online",
+    paymentMode: "cash" as "cash" | "online" | "bank_transfer",
     proofImageUrl: "",
   });
   const [editForm, setEditForm] = useState({
+    deductionMonth: "",
     teacherId: "",
     month: currentMonth,
     amount: 0,
     dateGiven: format(new Date(), "yyyy-MM-dd"),
     notes: "",
-    paymentMode: "cash" as "cash" | "online",
+    paymentMode: "cash" as "cash" | "online" | "bank_transfer",
     proofImageUrl: "",
   });
 
@@ -143,7 +152,7 @@ export default function TeacherAdvances() {
             </div>
             <div class="meta">
               <div><strong>Receipt No:</strong> ${escapeHtml(receiptNo)}</div>
-              <div><strong>Printed:</strong> ${escapeHtml(format(new Date(), "yyyy-MM-dd HH:mm"))}</div>
+              <div><strong>Printed:</strong> ${escapeHtml(formatPortalDateTime(new Date()))}</div>
             </div>
             <div class="section-title">Teacher Details</div>
             <table>
@@ -151,17 +160,19 @@ export default function TeacherAdvances() {
                 <tr><td>Teacher Name</td><td>${escapeHtml(teacher?.name ?? "Unknown")}</td></tr>
                 <tr><td>Contact</td><td>${escapeHtml(teacher?.contact ?? "-")}</td></tr>
                 <tr><td>CNIC</td><td>${escapeHtml(teacher?.cnic ?? "-")}</td></tr>
-                <tr><td>Joining Date</td><td>${escapeHtml(teacher?.joiningDate ?? "-")}</td></tr>
+                <tr><td>Joining Date</td><td>${escapeHtml(formatPortalDate(teacher?.joiningDate ?? "-"))}</td></tr>
               </tbody>
             </table>
             <div class="section-title">Advance Salary Details</div>
             <table>
               <tbody>
                 <tr><td>Advance Amount</td><td class="amount">${escapeHtml(formatPKR(advance.amount))}</td></tr>
-                <tr><td>Salary Month</td><td>${escapeHtml(advance.month)}</td></tr>
+                <tr><td>Payment Month</td><td>${escapeHtml(advance.month)}</td></tr>
+                <tr><td>Deduction Month</td><td>${escapeHtml(advance.deductionMonth || "Legacy record")}</td></tr>
+                ${advance.deductionMonth ? `<tr><td>Recovered</td><td>${escapeHtml(formatPKR(advance.recoveredAmount ?? 0))}</td></tr><tr><td>Remaining</td><td>${escapeHtml(formatPKR(Math.max(0, advance.amount - (advance.recoveredAmount ?? 0))))}</td></tr>` : ""}
                 <tr><td>Monthly Salary</td><td>${escapeHtml(formatPKR(monthlySalary))}</td></tr>
-                <tr><td>Date Given</td><td>${escapeHtml(advance.dateGiven)}</td></tr>
-                <tr><td>Payment Mode</td><td>${escapeHtml(advance.paymentMode === "online" ? "Online" : "Cash")}</td></tr>
+                <tr><td>Date Given</td><td>${escapeHtml(formatPortalDate(advance.dateGiven))}</td></tr>
+                <tr><td>Payment Mode</td><td>${escapeHtml(advance.paymentMode === "bank_transfer" ? "Bank Transfer" : advance.paymentMode === "online" ? "Online" : "Cash")}</td></tr>
               </tbody>
             </table>
             <div class="section-title">Notes</div>
@@ -222,13 +233,14 @@ export default function TeacherAdvances() {
     );
 
     const existingAdvances = advances
-      .filter((advance) => advance.teacherId === teacherId && advance.month === month && advance.id !== excludeAdvanceId)
-      .reduce((sum, advance) => sum + advance.amount, 0);
+      .filter((advance) => advance.teacherId === teacherId && (advance.deductionMonth || advance.month) === month && advance.id !== excludeAdvanceId)
+      .reduce((sum, advance) => sum + (advance.deductionMonth ? Math.max(0,advance.amount-(advance.recoveredAmount ?? 0)) : advance.amount), 0);
 
     return totalSalaryForMonth - existingAdvances;
   };
 
   const handleSubmit = async () => {
+    if (submittingRef.current || settingsLoading || salariesLoading || loading) return;
     if (!form.teacherId) {
       toast.error("Select a teacher");
       return;
@@ -244,9 +256,13 @@ export default function TeacherAdvances() {
 
     const teacher = teachers.find((item) => item.id === form.teacherId);
     if (!teacher) return;
-    const remaining = getRemainingAdvanceAllowance(form.teacherId, currentMonth);
+    if (settings.advanceRecoveryEnabled && (!form.deductionMonth || form.deductionMonth < form.dateGiven.slice(0,7)
+      || isSalaryMonthSettled(salaries,form.teacherId,form.deductionMonth))) {
+      toast.error("Select an unpaid deduction month on or after the payment month"); return;
+    }
+    const remaining = getRemainingAdvanceAllowance(form.teacherId, form.deductionMonth || currentMonth);
 
-    if (form.amount > remaining) {
+    if (!settings.advanceRecoveryEnabled && form.amount > remaining) {
       const alreadyAdvanced = advances
         .filter((advance) => advance.teacherId === form.teacherId && advance.month === currentMonth)
         .reduce((sum, advance) => sum + advance.amount, 0);
@@ -254,27 +270,36 @@ export default function TeacherAdvances() {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
-    const error = await addAdvance({
-      teacherId: form.teacherId,
-      month: currentMonth,
-      amount: form.amount,
-      dateGiven: format(new Date(), "yyyy-MM-dd"),
-      paymentMode: form.paymentMode,
-      notes: form.notes || "Advance salary",
-      proofImageUrl: form.proofImageUrl,
-    });
-    setSubmitting(false);
+    try {
+      const input = {
+        teacherId: form.teacherId,
+        month: settings.advanceRecoveryEnabled ? form.dateGiven.slice(0,7) : currentMonth,
+        amount: form.amount,
+        dateGiven: settings.advanceRecoveryEnabled ? form.dateGiven : format(new Date(), "yyyy-MM-dd"),
+        ...(settings.advanceRecoveryEnabled ? { deductionMonth: form.deductionMonth } : {}),
+        paymentMode: form.paymentMode,
+        notes: form.notes || "Advance salary",
+        proofImageUrl: form.proofImageUrl,
+      };
+      const fingerprint = JSON.stringify(input);
+      if (advanceRequest.current && advanceRequest.current.fingerprint !== fingerprint) throw new Error("Check the previous advance receipt before changing an unconfirmed payment");
+      advanceRequest.current ??= { id: crypto.randomUUID(), fingerprint };
+      const error = await addAdvance(input, advanceRequest.current.id);
 
-    if (error) {
-      toast.error("Failed to record advance salary");
-      return;
-    }
+      if (error) {
+        throw error;
+      }
 
-    toast.success(`Advance of ${formatPKR(form.amount)} issued to ${teacher.name}`);
-    setOpen(false);
-    setTeacherSearch("");
-    setForm({ teacherId: "", amount: 0, notes: "", paymentMode: "cash", proofImageUrl: "" });
+      toast.success(`Advance of ${formatPKR(form.amount)} issued to ${teacher.name}`);
+      setOpen(false);
+      setTeacherSearch("");
+      advanceRequest.current = undefined;
+      setForm({ teacherId: "", amount: 0, notes: "", paymentMode: "cash", proofImageUrl: "", deductionMonth: "", dateGiven: format(new Date(), "yyyy-MM-dd") });
+    } catch (error) {
+      toast.error(error && typeof error === "object" && "message" in error ? String(error.message) : "Advance payment was not confirmed");
+    } finally { submittingRef.current = false; setSubmitting(false); }
   };
 
   const openEditDialog = (advance: TeacherAdvance) => {
@@ -282,10 +307,11 @@ export default function TeacherAdvances() {
     setEditForm({
       teacherId: advance.teacherId,
       month: advance.month,
+      deductionMonth: advance.deductionMonth || "",
       amount: advance.amount,
       dateGiven: advance.dateGiven,
       notes: advance.notes,
-      paymentMode: advance.paymentMode as "cash" | "online",
+      paymentMode: advance.paymentMode as "cash" | "online" | "bank_transfer",
       proofImageUrl: advance.proofImageUrl,
     });
     setEditTeacherSearch(getTeacherName(advance.teacherId));
@@ -307,7 +333,7 @@ export default function TeacherAdvances() {
     }
 
     const remaining = getRemainingAdvanceAllowance(editForm.teacherId, editForm.month, editingAdvanceId);
-    if (editForm.amount > remaining) {
+    if (!editForm.deductionMonth && editForm.amount > remaining) {
       toast.error(`Maximum advance available for ${editForm.month}: ${formatPKR(remaining)}`);
       return;
     }
@@ -315,12 +341,13 @@ export default function TeacherAdvances() {
     setEditSubmitting(true);
     const error = await updateAdvance(editingAdvanceId, {
       teacherId: editForm.teacherId,
-      month: editForm.month,
+      month: editForm.deductionMonth ? editForm.dateGiven.slice(0,7) : editForm.month,
       amount: editForm.amount,
       dateGiven: editForm.dateGiven,
       paymentMode: editForm.paymentMode,
       notes: editForm.notes || "Advance salary",
       proofImageUrl: editForm.proofImageUrl,
+      ...(editForm.deductionMonth ? { deductionMonth: editForm.deductionMonth } : {}),
     });
     setEditSubmitting(false);
 
@@ -346,10 +373,11 @@ export default function TeacherAdvances() {
           <Dialog
             open={open}
             onOpenChange={(nextOpen) => {
+              if (submittingRef.current) return;
               setOpen(nextOpen);
               if (!nextOpen) {
                 setTeacherSearch("");
-                setForm({ teacherId: "", amount: 0, notes: "", paymentMode: "cash", proofImageUrl: "" });
+                setForm({ teacherId: "", amount: 0, notes: "", paymentMode: "cash", proofImageUrl: "", deductionMonth: "", dateGiven: format(new Date(), "yyyy-MM-dd") });
               }
             }}
           >
@@ -358,12 +386,13 @@ export default function TeacherAdvances() {
                 <Plus className="h-4 w-4 mr-1" /> Issue Advance Salary
               </Button>
             </DialogTrigger>
-            <DialogContent className="max-w-md">
+            <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
               <DialogHeader><DialogTitle>Issue Advance Salary</DialogTitle></DialogHeader>
-              <div className="space-y-3">
+              <fieldset className="min-w-0 space-y-3" disabled={submitting}>
                 <div>
                   <Label>Teacher</Label>
-                  <Select value={form.teacherId} onValueChange={(value) => setForm({ ...form, teacherId: value })}>
+                  <Select value={form.teacherId} onValueChange={(value) => setForm({ ...form, teacherId: value,
+                    deductionMonth: settings.advanceRecoveryEnabled ? suggestAdvanceDeductionMonth(salaries,value,form.dateGiven) : "" })}>
                     <SelectTrigger><SelectValue placeholder="Select teacher" /></SelectTrigger>
                     <SelectContent>
                       <div className="sticky top-0 z-10 bg-popover p-2">
@@ -390,6 +419,11 @@ export default function TeacherAdvances() {
                     </SelectContent>
                   </Select>
                 </div>
+                {settings.advanceRecoveryEnabled && <>
+                  <div><Label htmlFor="advance-date-given">Date Given</Label><DateInput id="advance-date-given" value={form.dateGiven} onChange={event => setForm({ ...form, dateGiven: event.target.value,
+                    deductionMonth: event.target.value && form.teacherId ? suggestAdvanceDeductionMonth(salaries,form.teacherId,event.target.value) : "" })} /></div>
+                  <div><Label htmlFor="advance-deduction-month">Deduction Month</Label><Input id="advance-deduction-month" type="month" min={form.dateGiven.slice(0,7)} value={form.deductionMonth} onChange={event => setForm({ ...form, deductionMonth: event.target.value })} /></div>
+                </>}
                 {form.teacherId && (() => {
                   const teacher = teachers.find((item) => item.id === form.teacherId);
                   const base = teacher
@@ -397,16 +431,16 @@ export default function TeacherAdvances() {
                         getEffectiveTeacherMonthlySalary(
                           teacher.monthlySalary,
                           teacher.joiningDate,
-                          currentMonth,
+                          form.deductionMonth || currentMonth,
                           settings.annualIncrementPercentage
                         ),
                         teacher.joiningDate,
-                        currentMonth
+                        form.deductionMonth || currentMonth
                       )
                     : 0;
                   const existingAdvances = advances
-                    .filter((advance) => advance.teacherId === form.teacherId && advance.month === currentMonth)
-                    .reduce((sum, advance) => sum + advance.amount, 0);
+                    .filter((advance) => advance.teacherId === form.teacherId && (advance.deductionMonth || advance.month) === (form.deductionMonth || currentMonth))
+                    .reduce((sum, advance) => sum + (advance.deductionMonth ? Math.max(0,advance.amount-(advance.recoveredAmount ?? 0)) : advance.amount), 0);
                   const remaining = base - existingAdvances;
 
                   return (
@@ -415,7 +449,7 @@ export default function TeacherAdvances() {
                       {existingAdvances > 0 && (
                         <p>Already Advanced: <strong className="text-destructive">{formatPKR(existingAdvances)}</strong></p>
                       )}
-                      <p>Available for Advance: <strong className="text-primary">{formatPKR(remaining)}</strong></p>
+                      {!settings.advanceRecoveryEnabled && <p>Available for Advance: <strong className="text-primary">{formatPKR(Math.max(0,remaining))}</strong></p>}
                     </div>
                   );
                 })()}
@@ -430,11 +464,11 @@ export default function TeacherAdvances() {
                 </div>
                 <div>
                   <Label>Payment Mode</Label>
-                  <Select value={form.paymentMode} onValueChange={(value) => setForm({ ...form, paymentMode: value as "cash" | "online" })}>
+                  <Select value={form.paymentMode} onValueChange={(value) => setForm({ ...form, paymentMode: value as "cash" | "online" | "bank_transfer" })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="cash">Cash</SelectItem>
-                      <SelectItem value="online">Online</SelectItem>
+                      <SelectItem value="online">Online</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -453,10 +487,10 @@ export default function TeacherAdvances() {
                     placeholder="e.g. Advance for Eid"
                   />
                 </div>
-                <Button className="w-full" onClick={handleSubmit} disabled={submitting}>
+                <Button className="w-full" onClick={handleSubmit} disabled={submitting || salariesLoading || settingsLoading || loading}>
                   {submitting ? "Saving..." : "Issue Advance"}
                 </Button>
-              </div>
+              </fieldset>
             </DialogContent>
           </Dialog>
         )}
@@ -532,7 +566,7 @@ export default function TeacherAdvances() {
                   <TableHead>S.No</TableHead>
                   <TableHead>Teacher</TableHead>
                   <TableHead>Amount</TableHead>
-                  <TableHead>Month</TableHead>
+                  <TableHead>Payment Month</TableHead><TableHead>Deduction Month</TableHead><TableHead>Recovered</TableHead><TableHead>Remaining</TableHead><TableHead>Recovery Status</TableHead>
                   <TableHead>Date Given</TableHead>
                   <TableHead>Mode</TableHead>
                   <TableHead>Notes</TableHead>
@@ -546,10 +580,14 @@ export default function TeacherAdvances() {
                     <TableCell className="font-medium">{getTeacherName(advance.teacherId)}</TableCell>
                     <TableCell className="font-semibold text-primary">{formatPKR(advance.amount)}</TableCell>
                     <TableCell>{advance.month}</TableCell>
-                    <TableCell>{advance.dateGiven}</TableCell>
+                    <TableCell>{advance.deductionMonth || "Legacy record"}</TableCell>
+                    <TableCell>{advance.deductionMonth ? formatPKR(advance.recoveredAmount ?? 0) : "-"}</TableCell>
+                    <TableCell>{advance.deductionMonth ? formatPKR(Math.max(0,advance.amount-(advance.recoveredAmount ?? 0))) : "-"}</TableCell>
+                    <TableCell>{advance.deductionMonth ? (advance.recoveredAmount ?? 0) >= advance.amount ? "Recovered" : (advance.recoveredAmount ?? 0) > 0 ? "Partial" : "Pending" : "Legacy"}</TableCell>
+                    <TableCell>{formatPortalDate(advance.dateGiven)}</TableCell>
                     <TableCell>
                       <Badge variant={advance.paymentMode === "online" ? "default" : "secondary"}>
-                        {advance.paymentMode}
+                        {advance.paymentMode === "bank_transfer" ? "Bank Transfer" : advance.paymentMode}
                       </Badge>
                     </TableCell>
                     <TableCell className="max-w-[220px] truncate text-muted-foreground">{advance.notes || "-"}</TableCell>
@@ -564,7 +602,7 @@ export default function TeacherAdvances() {
                           </Button>
                           <AlertDialog>
                             <AlertDialogTrigger asChild>
-                              <Button variant="ghost" size="icon" className="text-destructive hover:text-destructive">
+                              <Button variant="ghost" size="icon" disabled={(advance.recoveredAmount ?? 0) > 0} className="text-destructive hover:text-destructive">
                                 <Trash2 className="h-4 w-4" />
                               </Button>
                             </AlertDialogTrigger>
@@ -612,6 +650,7 @@ export default function TeacherAdvances() {
             setEditingAdvanceId(null);
             setEditTeacherSearch("");
             setEditForm({
+              deductionMonth: "",
               teacherId: "",
               month: currentMonth,
               amount: 0,
@@ -623,7 +662,7 @@ export default function TeacherAdvances() {
           }
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
           <DialogHeader><DialogTitle>Edit Advance Salary</DialogTitle></DialogHeader>
           <div className="space-y-3">
             <div>
@@ -659,14 +698,15 @@ export default function TeacherAdvances() {
               <Label>Month</Label>
               <Input
                 type="month"
-                value={editForm.month}
+                disabled={Boolean(editForm.deductionMonth)}
+                value={editForm.deductionMonth ? editForm.dateGiven.slice(0,7) : editForm.month}
                 onChange={(e) => setEditForm({ ...editForm, month: e.target.value })}
               />
             </div>
+            {editForm.deductionMonth && <div><Label htmlFor="edit-advance-deduction">Deduction Month</Label><Input id="edit-advance-deduction" type="month" value={editForm.deductionMonth} onChange={event => setEditForm({ ...editForm, deductionMonth: event.target.value })} /></div>}
             <div>
               <Label>Date Given</Label>
-              <Input
-                type="date"
+              <DateInput
                 value={editForm.dateGiven}
                 onChange={(e) => setEditForm({ ...editForm, dateGiven: e.target.value })}
               />
@@ -682,11 +722,11 @@ export default function TeacherAdvances() {
             </div>
             <div>
               <Label>Payment Mode</Label>
-              <Select value={editForm.paymentMode} onValueChange={(value) => setEditForm({ ...editForm, paymentMode: value as "cash" | "online" })}>
+              <Select value={editForm.paymentMode} onValueChange={(value) => setEditForm({ ...editForm, paymentMode: value as "cash" | "online" | "bank_transfer" })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="cash">Cash</SelectItem>
-                  <SelectItem value="online">Online</SelectItem>
+                  <SelectItem value="online">Online</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem>
                 </SelectContent>
               </Select>
             </div>

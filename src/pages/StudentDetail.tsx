@@ -1,8 +1,10 @@
+import { formatPortalDate } from "@/lib/formatDate";
 import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { useStudents, usePayments, useFeeStructures } from "@/store/useStore";
 import { useAuth } from "@/hooks/useAuth";
 import { formatPKR } from "@/lib/currency";
+import { formatFeeMonth } from "@/lib/formatMonth";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -37,15 +39,18 @@ import { toast } from "@/hooks/use-toast";
 import { getStudentFeeStartDate, getStudentMonthlyDue, isJoiningMonth, isLeavingMonth } from "@/lib/proration";
 import { getStudentMonthlyFee } from "@/lib/studentFees";
 import { getPaymentTotalAmount, getStudentPendingFeeBalance } from "@/lib/studentPendingFees";
+import { isStudentViewOnly } from "@/lib/studentViewAccess";
+import { usePaymentSubmission } from "@/hooks/usePaymentSubmission";
 
 export default function StudentDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { students } = useStudents();
   const { payments, addPayment } = usePayments();
+  const submission = usePaymentSubmission(addPayment);
   const { fees } = useFeeStructures();
   const { user, permissions } = useAuth();
-  const canViewAllPaymentRecords = permissions.canManageRoles;
+  const canViewAllPaymentRecords = permissions.canManageRoles || isStudentViewOnly(permissions);
 
   const [payDialogOpen, setPayDialogOpen] = useState(false);
   const [filterFeeType, setFilterFeeType] = useState<string>("all");
@@ -70,6 +75,8 @@ export default function StudentDetail() {
     });
 
   const handleRecordPayment = async () => {
+    if (submission.busy.current) return;
+    if (!permissions.canCollectFees) return;
     const monthlyAmount = parseFloat(payForm.amountPaid) || 0;
     const pendingFeePaid = parseFloat(payForm.pendingFeePaid) || 0;
     if (!id || monthlyAmount + pendingFeePaid <= 0) return;
@@ -81,20 +88,25 @@ export default function StudentDetail() {
       toast({ title: "Invalid pending fee payment", description: `Pending fee payment cannot exceed ${formatPKR(standalonePendingFeeBalance)}` });
       return;
     }
-    await addPayment({
-      studentId: id,
-      feeType: payForm.feeType,
-      amountPaid: monthlyAmount,
-      pendingFeePaid,
-      date: format(new Date(), "yyyy-MM-dd"),
-      feeMonth: payForm.feeMonth,
-      notes: payForm.notes,
-      collectedBy: user?.id ?? null,
-      paymentMode: payForm.paymentMode,
-    });
-    toast({ title: "Payment recorded", description: `${formatPKR(monthlyAmount + pendingFeePaid)} received.` });
-    resetPayForm();
-    setPayDialogOpen(false);
+    try {
+      const saved = await submission.submit({
+        studentId: id,
+        feeType: payForm.feeType,
+        amountPaid: monthlyAmount,
+        pendingFeePaid,
+        date: format(new Date(), "yyyy-MM-dd"),
+        feeMonth: payForm.feeMonth,
+        notes: payForm.notes,
+        collectedBy: user?.id ?? null,
+        paymentMode: payForm.paymentMode,
+      });
+      if (!saved) return;
+      toast({ title: "Payment recorded", description: `${formatPKR(monthlyAmount + pendingFeePaid)} received.` });
+      resetPayForm();
+      setPayDialogOpen(false);
+    } catch (error) {
+      toast({ title: "Payment not confirmed", description: error && typeof error === "object" && "message" in error ? String(error.message) : "Please retry with the same details.", variant: "destructive" });
+    }
   };
 
   const student = students.find((s) => s.id === id);
@@ -174,11 +186,11 @@ export default function StudentDetail() {
     }
   }
 
-  const totalDue = pendingMonths.reduce((s, m) => s + m.due, 0) + standalonePendingFeeBalance;
   const totalPaid = studentPayments
     .reduce((s, p) => s + getPaymentTotalAmount(p), 0);
   const monthlyPending = pendingMonths.reduce((s, m) => s + Math.max(0, m.balance), 0);
   const totalPending = monthlyPending + standalonePendingFeeBalance;
+  const totalPayableToDate = totalPaid + totalPending;
   const unpaidMonths = pendingMonths.filter((m) => m.balance > 0);
 
   if (!student) {
@@ -205,7 +217,7 @@ export default function StudentDetail() {
           </p>
         </div>
         <div className="ml-auto flex items-center gap-2">
-          <Dialog open={payDialogOpen} onOpenChange={(open) => { setPayDialogOpen(open); if (!open) resetPayForm(); }}>
+          <Dialog open={payDialogOpen} onOpenChange={(open) => { if (submission.busy.current) return; setPayDialogOpen(open); if (!open) resetPayForm(); }}>
             {permissions.canCollectFees && (
               <DialogTrigger asChild>
                 <Button size="sm">
@@ -217,7 +229,7 @@ export default function StudentDetail() {
               <DialogHeader>
                 <DialogTitle>Record Payment for {student.name}</DialogTitle>
               </DialogHeader>
-              <div className="space-y-4 pt-2">
+              <fieldset disabled={submission.saving} className="min-w-0 space-y-4 pt-2">
                 <div>
                   <Label>Fee Type</Label>
                   <Select value={payForm.feeType} onValueChange={(v) => setPayForm({ ...payForm, feeType: v as "tuition" | "registration" })}>
@@ -283,8 +295,8 @@ export default function StudentDetail() {
                   <Label>Notes</Label>
                   <Input value={payForm.notes} onChange={(e) => setPayForm({ ...payForm, notes: e.target.value })} placeholder="Optional notes" />
                 </div>
-                <Button onClick={handleRecordPayment} className="w-full">Record Payment</Button>
-              </div>
+                <Button onClick={handleRecordPayment} disabled={submission.saving} className="w-full">{submission.saving ? "Saving..." : "Record Payment"}</Button>
+              </fieldset>
             </DialogContent>
           </Dialog>
           <Badge variant={student.status === "active" ? "default" : "secondary"}>
@@ -312,11 +324,11 @@ export default function StudentDetail() {
             </div>
             <div>
               <p className="text-muted-foreground">Joining Date</p>
-              <p className="font-medium">{student.enrollmentDate}</p>
+              <p className="font-medium">{formatPortalDate(student.enrollmentDate)}</p>
             </div>
             <div>
               <p className="text-muted-foreground">Leaving Date</p>
-              <p className="font-medium">{student.leavingDate ?? "-"}</p>
+              <p className="font-medium">{formatPortalDate(student.leavingDate, "-")}</p>
             </div>
             <div>
               <p className="text-muted-foreground">Monthly Fee</p>
@@ -330,19 +342,19 @@ export default function StudentDetail() {
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Card>
           <CardContent className="pt-6">
-            <p className="text-sm text-muted-foreground">Total Fees Due</p>
-            <p className="text-2xl font-bold">{formatPKR(totalDue)}</p>
+            <p className="text-sm text-muted-foreground">Total Payable To Date</p>
+            <p className="text-2xl font-bold">{formatPKR(totalPayableToDate)}</p>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-6">
-            <p className="text-sm text-muted-foreground">Total Paid</p>
+            <p className="text-sm text-muted-foreground">Total Amount Received</p>
             <p className="text-2xl font-bold text-primary">{formatPKR(totalPaid)}</p>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-6">
-            <p className="text-sm text-muted-foreground">Pending Balance</p>
+            <p className="text-sm text-muted-foreground">Remaining Pending Balance</p>
             <p className={`text-2xl font-bold ${totalPending > 0 ? "text-destructive" : ""}`}>
               {formatPKR(Math.max(0, totalPending))}
             </p>
@@ -446,7 +458,7 @@ export default function StudentDetail() {
                   <SelectContent>
                     <SelectItem value="all">All Months</SelectItem>
                     {paymentMonths.map((m) => (
-                      <SelectItem key={m} value={m}>{m}</SelectItem>
+                    <SelectItem key={m} value={m}>{formatFeeMonth(m)}</SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
@@ -479,7 +491,7 @@ export default function StudentDetail() {
                   ) : (
                     filteredPayments.map((p) => (
                       <TableRow key={p.id}>
-                        <TableCell>{p.date}</TableCell>
+                        <TableCell>{formatPortalDate(p.date)}</TableCell>
                         <TableCell>{p.feeMonth || "—"}</TableCell>
                         <TableCell>
                           <Badge variant="secondary" className="capitalize">{p.feeType}</Badge>

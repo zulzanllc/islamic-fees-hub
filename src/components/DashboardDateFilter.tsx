@@ -1,3 +1,4 @@
+import { DateInput } from "@/components/DateInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -6,9 +7,10 @@ import type { DashboardDateFilterValue } from "@/lib/dashboardDateRange";
 interface DashboardDateFilterProps {
   value: DashboardDateFilterValue;
   onChange: (value: DashboardDateFilterValue) => void;
+  allowAllMonths?: boolean;
 }
 
-export function DashboardDateFilter({ value, onChange }: DashboardDateFilterProps) {
+export function DashboardDateFilter({ value, onChange, allowAllMonths = false }: DashboardDateFilterProps) {
   return (
     <div className="flex flex-wrap items-end gap-3">
       <div className="space-y-1">
@@ -18,6 +20,7 @@ export function DashboardDateFilter({ value, onChange }: DashboardDateFilterProp
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
+            {allowAllMonths && <SelectItem value="all">All Months</SelectItem>}
             <SelectItem value="year">Yearly</SelectItem>
             <SelectItem value="month">Monthly</SelectItem>
             <SelectItem value="custom">Custom Range</SelectItem>
@@ -55,19 +58,17 @@ export function DashboardDateFilter({ value, onChange }: DashboardDateFilterProp
         <>
           <div className="space-y-1">
             <Label className="text-xs text-muted-foreground">From</Label>
-            <Input
-              type="date"
+            <DateInput
               value={value.startDate}
-              onChange={(event) => onChange({ ...value, startDate: event.target.value })}
+              onValueChange={(date) => onChange({ ...value, startDate: date })}
               className="w-[155px]"
             />
           </div>
           <div className="space-y-1">
             <Label className="text-xs text-muted-foreground">To</Label>
-            <Input
-              type="date"
+            <DateInput
               value={value.endDate}
-              onChange={(event) => onChange({ ...value, endDate: event.target.value })}
+              onValueChange={(date) => onChange({ ...value, endDate: date })}
               className="w-[155px]"
             />
           </div>

@@ -1,3 +1,5 @@
+import { DateInput } from "@/components/DateInput";
+import { formatPortalDate } from "@/lib/formatDate";
 import { useMemo, useState } from "react";
 import { useTeachers, useTeacherAttendance } from "@/store/useTeacherStore";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -103,7 +105,7 @@ export default function TeacherAttendance() {
                   </SelectContent>
                 </Select>
               </div>
-              <div><Label>Date</Label><Input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
+              <div><Label>Date</Label><DateInput value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} /></div>
               <div><Label>Time In</Label><Input type="time" value={form.timeIn} onChange={(e) => setForm({ ...form, timeIn: e.target.value })} /></div>
               <div><Label>Time Out</Label><Input type="time" value={form.timeOut} onChange={(e) => setForm({ ...form, timeOut: e.target.value })} /></div>
               <div><Label>Notes</Label><Input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></div>
@@ -126,7 +128,7 @@ export default function TeacherAttendance() {
                   <TableRow key={a.id}>
                     <TableCell className="text-xs text-muted-foreground font-mono">{index + 1}</TableCell>
                     <TableCell className="font-medium">{getTeacherName(a.teacherId)}</TableCell>
-                    <TableCell>{a.date}</TableCell>
+                    <TableCell>{formatPortalDate(a.date)}</TableCell>
                     <TableCell>{a.timeIn ?? "—"}</TableCell>
                     <TableCell>{a.timeOut ?? "—"}</TableCell>
                     <TableCell className="text-muted-foreground">{a.notes}</TableCell>

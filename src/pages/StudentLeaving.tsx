@@ -1,3 +1,5 @@
+import { DateInput } from "@/components/DateInput";
+import { formatPortalDate } from "@/lib/formatDate";
 import { useMemo, useState } from "react";
 import { format, parseISO, eachMonthOfInterval, startOfMonth } from "date-fns";
 import { UserMinus, AlertCircle, CheckCircle2, Search } from "lucide-react";
@@ -21,6 +23,7 @@ import { formatFeeMonth } from "@/lib/formatMonth";
 import { getStudentFeeStartDate, getStudentMonthlyDue, isJoiningMonth, isLeavingMonth } from "@/lib/proration";
 import { getStudentMonthlyFee } from "@/lib/studentFees";
 import { toast } from "sonner";
+import { useAuth } from "@/hooks/useAuth";
 
 type PreviewMonth = {
   month: string;
@@ -31,6 +34,7 @@ type PreviewMonth = {
 };
 
 export default function StudentLeaving() {
+  const { permissions } = useAuth();
   const { students, updateStudent } = useStudents();
   const { payments } = usePayments();
   const { fees } = useFeeStructures();
@@ -114,6 +118,7 @@ export default function StudentLeaving() {
   const pendingMonths = preview.months.filter((month) => month.balance > 0);
 
   const handleMarkLeft = async () => {
+    if (!permissions.canEditStudents) return;
     if (!selectedStudent || !preview.valid) {
       toast.error(preview.message || "Select a valid student and leaving date");
       return;
@@ -193,8 +198,7 @@ export default function StudentLeaving() {
 
             <div className="space-y-2">
               <Label>Leaving Date</Label>
-              <Input
-                type="date"
+              <DateInput
                 value={leavingDate}
                 min={selectedStudent?.enrollmentDate}
                 onChange={(event) => setLeavingDate(event.target.value)}
@@ -209,7 +213,7 @@ export default function StudentLeaving() {
                 </div>
                 <div className="flex justify-between gap-3">
                   <span className="text-muted-foreground">Joining Date</span>
-                  <span className="font-medium">{selectedStudent.enrollmentDate}</span>
+                  <span className="font-medium">{formatPortalDate(selectedStudent.enrollmentDate)}</span>
                 </div>
                 <div className="flex justify-between gap-3">
                   <span className="text-muted-foreground">Monthly Fee</span>
@@ -225,9 +229,9 @@ export default function StudentLeaving() {
               </div>
             )}
 
-            <Button className="w-full" onClick={handleMarkLeft} disabled={!selectedStudent || !preview.valid || submitting}>
+            {permissions.canEditStudents && <Button className="w-full" onClick={handleMarkLeft} disabled={!selectedStudent || !preview.valid || submitting}>
               {submitting ? "Updating..." : "Mark Student as Left"}
-            </Button>
+            </Button>}
           </CardContent>
         </Card>
 
@@ -334,8 +338,8 @@ export default function StudentLeaving() {
                       <p className="text-xs text-muted-foreground">{student.studentCode}</p>
                     </TableCell>
                     <TableCell>{student.classGrade}</TableCell>
-                    <TableCell>{student.enrollmentDate}</TableCell>
-                    <TableCell>{student.leavingDate}</TableCell>
+                    <TableCell>{formatPortalDate(student.enrollmentDate)}</TableCell>
+                    <TableCell>{formatPortalDate(student.leavingDate)}</TableCell>
                   </TableRow>
                 ))
               )}

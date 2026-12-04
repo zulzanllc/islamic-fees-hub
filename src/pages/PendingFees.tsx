@@ -1,5 +1,7 @@
+import { formatPortalDate } from "@/lib/formatDate";
 import { useMemo, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Table } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,17 +20,27 @@ import { downloadCSV } from "@/lib/exportCsv";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import type { Student } from "@/types";
-import { getStudentFeeStartDate, getStudentMonthlyDue, getStudentTotalDueThroughMonth, isJoiningMonth, isLeavingMonth } from "@/lib/proration";
+import {
+  getStudentFeeStartDate,
+  getMonthKeysThrough,
+  getStudentMonthlyDue,
+  getStudentTotalDueThroughMonth,
+  isJoiningMonth,
+  isLeavingMonth,
+} from "@/lib/proration";
 import { getStudentMonthlyFee } from "@/lib/studentFees";
 import { getStudentPendingFeeBalance } from "@/lib/studentPendingFees";
+import { usePaymentSubmission } from "@/hooks/usePaymentSubmission";
 
 export default function PendingFees() {
   const { students } = useStudents();
   const { payments, addPayment } = usePayments();
+  const submission = usePaymentSubmission(addPayment);
   const { fees } = useFeeStructures();
   const { user, permissions } = useAuth();
 
-  const [selectedMonth, setSelectedMonth] = useState(format(new Date(), "yyyy-MM"));
+  const currentMonth = format(new Date(), "yyyy-MM");
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
   const [selectedClasses, setSelectedClasses] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -39,7 +51,17 @@ export default function PendingFees() {
   const [pendingFeePaymentAmount, setPendingFeePaymentAmount] = useState("");
   const [paymentMode, setPaymentMode] = useState("cash");
   const [paymentNotes, setPaymentNotes] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const submitting = submission.saving;
+
+  const currentPaymentStudent = useMemo(() => {
+    if (!paymentStudent) return null;
+    const latestStudent = students.find((student) => student.id === paymentStudent.student.id) ?? paymentStudent.student;
+    return {
+      ...paymentStudent,
+      student: latestStudent,
+      pendingFeeBalance: getStudentPendingFeeBalance(latestStudent, payments),
+    };
+  }, [paymentStudent, students, payments]);
 
   const openPaymentDialog = (student: Student, monthlyPendingAmount: number, pendingFeeBalance: number, feeMonth: string) => {
     setPaymentStudent({ student, monthlyPendingAmount, pendingFeeBalance, feeMonth });
@@ -51,53 +73,54 @@ export default function PendingFees() {
   };
 
   const handleRecordPayment = async () => {
-    if (!paymentStudent) return;
+    if (submission.busy.current) return;
+    if (!permissions.canCollectFees) return;
+    if (!currentPaymentStudent) return;
     const amount = Number(paymentAmount);
     const pendingFeeAmount = Number(pendingFeePaymentAmount || 0);
     if (isNaN(amount) || amount < 0 || isNaN(pendingFeeAmount) || pendingFeeAmount < 0) {
       toast.error("Enter a valid amount");
       return;
     }
-    if (paymentStudent.monthlyPendingAmount > 0 && amount !== paymentStudent.monthlyPendingAmount) {
-      toast.error(`Monthly fee must be paid in full: ${formatPKR(paymentStudent.monthlyPendingAmount)}`);
+    if (currentPaymentStudent.monthlyPendingAmount > 0 && amount !== currentPaymentStudent.monthlyPendingAmount) {
+      toast.error(`Monthly fee must be paid in full: ${formatPKR(currentPaymentStudent.monthlyPendingAmount)}`);
       return;
     }
-    if (pendingFeeAmount > paymentStudent.pendingFeeBalance) {
-      toast.error(`Pending fee payment cannot exceed ${formatPKR(paymentStudent.pendingFeeBalance)}`);
+    if (pendingFeeAmount > currentPaymentStudent.pendingFeeBalance) {
+      toast.error(`Pending fee payment cannot exceed ${formatPKR(currentPaymentStudent.pendingFeeBalance)}`);
       return;
     }
     if (amount + pendingFeeAmount <= 0) {
       toast.error("Enter a payment amount");
       return;
     }
-    setSubmitting(true);
     try {
-      await addPayment({
-        studentId: paymentStudent.student.id,
+      const saved = await submission.submit({
+        studentId: currentPaymentStudent.student.id,
         feeType: "tuition",
         amountPaid: amount,
         pendingFeePaid: pendingFeeAmount,
         date: format(new Date(), "yyyy-MM-dd"),
-        feeMonth: paymentStudent.feeMonth,
+        feeMonth: currentPaymentStudent.feeMonth,
         notes: paymentNotes,
         collectedBy: user?.id ?? null,
         paymentMode,
       });
-      toast.success(`Payment of ${formatPKR(amount + pendingFeeAmount)} recorded for ${paymentStudent.student.name}`);
+      if (!saved) return;
+      toast.success(`Payment of ${formatPKR(amount + pendingFeeAmount)} recorded for ${currentPaymentStudent.student.name}`);
       setPaymentOpen(false);
-    } catch {
-      toast.error("Failed to record payment");
-    } finally {
-      setSubmitting(false);
+    } catch (error) {
+      toast.error(error && typeof error === "object" && "message" in error ? String(error.message) : "Payment was not confirmed. Please retry.");
     }
   };
 
   const monthOptions = useMemo(() => {
     const now = new Date();
-    return Array.from({ length: 12 }, (_, i) => {
+    const months = Array.from({ length: 12 }, (_, i) => {
       const d = subMonths(now, i);
       return { value: format(d, "yyyy-MM"), label: format(d, "MMMM yyyy") };
     });
+    return [{ value: "all", label: "All Months" }, ...months];
   }, []);
 
   const classOptions = useMemo(() => {
@@ -129,9 +152,15 @@ export default function PendingFees() {
   }, [students, selectedClasses]);
 
   const pendingData = useMemo(() => {
+    const isAllMonths = selectedMonth === "all";
+    const calculationMonth = isAllMonths ? currentMonth : selectedMonth;
     const paidStudents = new Map<string, number>();
     payments
-      .filter((p) => p.feeType === "tuition" && p.feeMonth <= selectedMonth)
+      .filter(
+        (p) =>
+          p.feeType === "tuition" &&
+          (isAllMonths ? p.feeMonth <= calculationMonth : p.feeMonth === calculationMonth)
+      )
       .forEach((p) => {
         paidStudents.set(p.studentId, (paidStudents.get(p.studentId) ?? 0) + p.amountPaid);
       });
@@ -142,14 +171,19 @@ export default function PendingFees() {
       if (!feeStartDate) return null;
 
       const cursor = new Date(feeStartDate.getFullYear(), feeStartDate.getMonth(), 1);
-      const [selectedYear, selectedMonthNumber] = selectedMonth.split("-").map(Number);
-      const end = new Date(selectedYear, selectedMonthNumber - 1, 1);
+      const [endYear, endMonth] = calculationMonth.split("-").map(Number);
+      const end = new Date(endYear, endMonth - 1, 1);
 
       while (cursor <= end) {
         const month = format(cursor, "yyyy-MM");
         const expected = getStudentMonthlyDue(monthlyFee, student.enrollmentDate, month, student.leavingDate);
         const paid = payments
-          .filter((payment) => payment.studentId === student.id && payment.feeType === "tuition" && payment.feeMonth === month)
+          .filter(
+            (payment) =>
+              payment.studentId === student.id &&
+              payment.feeType === "tuition" &&
+              payment.feeMonth === month
+          )
           .reduce((sum, payment) => sum + payment.amountPaid, 0);
         const pending = Math.max(0, expected - paid);
         if (pending > 0) return { month, pending };
@@ -160,19 +194,50 @@ export default function PendingFees() {
     };
 
     return eligibleStudents.map((student) => {
-      const expectedFee = getStudentTotalDueThroughMonth(
-        getStudentMonthlyFee(student, fees),
-        student.enrollmentDate,
-        selectedMonth,
-        student.leavingDate,
-        0
-      );
+      const monthlyFee = getStudentMonthlyFee(student, fees);
+      const monthKeys = isAllMonths
+        ? getMonthKeysThrough(student.enrollmentDate, calculationMonth, student.leavingDate)
+        : [];
+      const expectedFee = isAllMonths
+        ? getStudentTotalDueThroughMonth(
+            monthlyFee,
+            student.enrollmentDate,
+            calculationMonth,
+            student.leavingDate
+          )
+        : getStudentMonthlyDue(
+            monthlyFee,
+            student.enrollmentDate,
+            calculationMonth,
+            student.leavingDate
+          );
       const paidAmount = paidStudents.get(student.id) ?? 0;
-      const monthlyPendingAmount = Math.max(0, expectedFee - paidAmount);
-      const pendingFeeBalance = getStudentPendingFeeBalance(student, payments);
+      const monthlyPendingAmount = isAllMonths
+        ? monthKeys.reduce((sum, month) => {
+            const due = getStudentMonthlyDue(monthlyFee, student.enrollmentDate, month, student.leavingDate);
+            const paid = payments
+              .filter(
+                (payment) =>
+                  payment.studentId === student.id &&
+                  payment.feeType === "tuition" &&
+                  payment.feeMonth === month
+              )
+              .reduce((monthSum, payment) => monthSum + payment.amountPaid, 0);
+            return sum + Math.max(0, due - paid);
+          }, 0)
+        : Math.max(0, expectedFee - paidAmount);
+      const pendingFeeBalance = isAllMonths
+        ? getStudentPendingFeeBalance(student, payments)
+        : 0;
       const pendingAmount = monthlyPendingAmount + pendingFeeBalance;
+      const nextPendingFee = isAllMonths ? getNextPendingFee(student) : null;
       const status: "paid" | "partial" | "unpaid" =
-        pendingAmount <= 0 ? "paid" : paidAmount > 0 || pendingFeeBalance < (student.openingDueAmount ?? 0) ? "partial" : "unpaid";
+        pendingAmount <= 0
+          ? "paid"
+          : paidAmount > 0 ||
+              (isAllMonths && pendingFeeBalance < (student.openingDueAmount ?? 0))
+            ? "partial"
+            : "unpaid";
 
       return {
         student,
@@ -181,11 +246,13 @@ export default function PendingFees() {
         monthlyPendingAmount,
         pendingFeeBalance,
         pendingAmount,
+        collectionMonth: nextPendingFee?.month ?? calculationMonth,
+        collectionAmount: nextPendingFee?.pending ?? monthlyPendingAmount,
         status,
-        nextPendingFee: getNextPendingFee(student),
         prorated:
-          isJoiningMonth(student.enrollmentDate, selectedMonth) ||
-          isLeavingMonth(student.leavingDate, selectedMonth),
+          !isAllMonths &&
+          (isJoiningMonth(student.enrollmentDate, calculationMonth) ||
+            isLeavingMonth(student.leavingDate, calculationMonth)),
       };
     }).filter((d) => (d.expectedFee > 0 || d.pendingFeeBalance > 0) && d.status !== "paid")
       .filter((details) => {
@@ -200,7 +267,7 @@ export default function PendingFees() {
           student.contact.toLowerCase().includes(query)
         );
       });
-  }, [eligibleStudents, payments, fees, selectedMonth, searchQuery]);
+  }, [eligibleStudents, payments, fees, selectedMonth, currentMonth, searchQuery]);
 
   const totalPending = pendingData.reduce((s, d) => s + d.pendingAmount, 0);
 
@@ -214,9 +281,10 @@ export default function PendingFees() {
         {pendingData.length > 0 && (
           <Button variant="outline" size="sm" onClick={() => {
             const monthLabel = monthOptions.find(m => m.value === selectedMonth)?.label ?? selectedMonth;
+            const isAllMonths = selectedMonth === "all";
             downloadCSV(
-              `pending-fees-${selectedMonth}.csv`,
-              ["S.No", "Student", "Code", "Class", "Guardian", "Contact", "Joining Date", "Leaving Date", "Monthly Expected", "Monthly Paid", "Standalone Pending", "Total Pending", "Status"],
+              `pending-fees-${isAllMonths ? "all-months" : selectedMonth}.csv`,
+              ["S.No", "Student", "Code", "Class", "Guardian", "Contact", "Joining Date", "Leaving Date", isAllMonths ? "Total Expected" : "Monthly Expected", isAllMonths ? "Total Paid" : "Monthly Paid", "Standalone Pending", "Total Pending", "Status"],
               pendingData.map(({ student, expectedFee, paidAmount, pendingFeeBalance, pendingAmount, status }, index) => [
                 String(index + 1), student.name, student.studentCode, student.classGrade, student.guardianName, student.contact,
                 student.enrollmentDate, student.leavingDate ?? "", String(expectedFee), String(paidAmount), String(pendingFeeBalance), String(pendingAmount), status === "partial" ? "Partial" : "Unpaid",
@@ -331,28 +399,29 @@ export default function PendingFees() {
         </CardHeader>
         <CardContent>
           {pendingData.length === 0 ? (
-            <p className="text-sm text-muted-foreground py-8 text-center">All students have paid for this month! 🎉</p>
+            <p className="text-sm text-muted-foreground py-8 text-center">
+              {selectedMonth === "all" ? "No pending fees found." : "All students have paid for this month!"}
+            </p>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
+            <Table className="w-full text-sm border border-border">
                 <thead>
                   <tr className="border-b border-border">
-                    <th className="text-left py-3 px-2 font-medium text-muted-foreground">S.No</th>
-                    <th className="text-left py-3 px-2 font-medium text-muted-foreground">Student</th>
-                    <th className="text-left py-3 px-2 font-medium text-muted-foreground">Class</th>
-                    <th className="text-left py-3 px-2 font-medium text-muted-foreground">Guardian</th>
-                    <th className="text-left py-3 px-2 font-medium text-muted-foreground">Contact</th>
-                    <th className="text-left py-3 px-2 font-medium text-muted-foreground">Joining Date</th>
-                    <th className="text-right py-3 px-2 font-medium text-muted-foreground">Monthly Expected</th>
-                    <th className="text-right py-3 px-2 font-medium text-muted-foreground">Monthly Paid</th>
-                    <th className="text-right py-3 px-2 font-medium text-muted-foreground">Pending Fee</th>
-                    <th className="text-right py-3 px-2 font-medium text-muted-foreground">Pending</th>
-                    <th className="text-center py-3 px-2 font-medium text-muted-foreground">Status</th>
-                    {permissions.canCollectFees && <th className="text-center py-3 px-2 font-medium text-muted-foreground">Action</th>}
+                    <th className="sticky top-0 z-10 bg-background text-left py-3 px-2 font-medium text-muted-foreground">S.No</th>
+                    <th className="sticky top-0 z-10 bg-background text-left py-3 px-2 font-medium text-muted-foreground">Student</th>
+                    <th className="sticky top-0 z-10 bg-background text-left py-3 px-2 font-medium text-muted-foreground">Class</th>
+                    <th className="sticky top-0 z-10 bg-background text-left py-3 px-2 font-medium text-muted-foreground">Guardian</th>
+                    <th className="sticky top-0 z-10 bg-background text-left py-3 px-2 font-medium text-muted-foreground">Contact</th>
+                    <th className="sticky top-0 z-10 bg-background text-left py-3 px-2 font-medium text-muted-foreground">Joining Date</th>
+                    <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">{selectedMonth === "all" ? "Total Expected" : "Monthly Expected"}</th>
+                    <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">{selectedMonth === "all" ? "Total Paid" : "Monthly Paid"}</th>
+                    <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Pending Fee</th>
+                    <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Pending</th>
+                    <th className="sticky top-0 z-10 bg-background text-center py-3 px-2 font-medium text-muted-foreground">Status</th>
+                    {permissions.canCollectFees && <th className="sticky top-0 z-10 bg-background text-center py-3 px-2 font-medium text-muted-foreground">Action</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {pendingData.map(({ student, expectedFee, paidAmount, monthlyPendingAmount, pendingFeeBalance, pendingAmount, status, prorated, nextPendingFee }, index) => (
+                  {pendingData.map(({ student, expectedFee, paidAmount, pendingFeeBalance, pendingAmount, collectionAmount, collectionMonth, status, prorated }, index) => (
                     <tr key={student.id} className="border-b border-border last:border-0 hover:bg-muted/50">
                       <td className="py-3 px-2 text-xs text-muted-foreground font-mono">{index + 1}</td>
                       <td className="py-3 px-2">
@@ -361,13 +430,13 @@ export default function PendingFees() {
                         </Link>
                         <p className="text-xs text-muted-foreground">{student.studentCode}</p>
                         {student.leavingDate && (
-                          <p className="text-xs text-muted-foreground">Left {student.leavingDate}</p>
+                          <p className="text-xs text-muted-foreground">Left {formatPortalDate(student.leavingDate)}</p>
                         )}
                       </td>
                       <td className="py-3 px-2">{student.classGrade}</td>
                       <td className="py-3 px-2">{student.guardianName}</td>
                       <td className="py-3 px-2">{student.contact}</td>
-                      <td className="py-3 px-2">{student.enrollmentDate}</td>
+                      <td className="py-3 px-2">{formatPortalDate(student.enrollmentDate)}</td>
                       <td className="py-3 px-2 text-right">
                         {formatPKR(expectedFee)}
                         {prorated && <p className="text-xs text-muted-foreground">Prorated</p>}
@@ -382,7 +451,7 @@ export default function PendingFees() {
                       </td>
                       {permissions.canCollectFees && (
                         <td className="py-3 px-2 text-center">
-                          <Button size="sm" variant="outline" onClick={() => openPaymentDialog(student, nextPendingFee?.pending ?? monthlyPendingAmount, pendingFeeBalance, nextPendingFee?.month ?? selectedMonth)}>
+                          <Button size="sm" variant="outline" onClick={() => openPaymentDialog(student, collectionAmount, pendingFeeBalance, collectionMonth)}>
                             <CreditCard className="h-3 w-3 mr-1" /> Collect
                           </Button>
                         </td>
@@ -390,22 +459,21 @@ export default function PendingFees() {
                     </tr>
                   ))}
                 </tbody>
-              </table>
-            </div>
+            </Table>
           )}
         </CardContent>
       </Card>
 
       {/* Record Payment Dialog */}
-      <Dialog open={paymentOpen} onOpenChange={setPaymentOpen}>
+      <Dialog open={paymentOpen} onOpenChange={value => { if (!submission.busy.current) setPaymentOpen(value); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Record Payment</DialogTitle>
             <DialogDescription>
-              {paymentStudent && `Collecting fee from ${paymentStudent.student.name} (${paymentStudent.student.classGrade})`}
+              {currentPaymentStudent && `Collecting fee from ${currentPaymentStudent.student.name} (${currentPaymentStudent.student.classGrade})`}
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-4">
+          <fieldset disabled={submitting} className="min-w-0 space-y-4">
             <div className="space-y-2">
               <Label>Monthly Fee Amount (PKR)</Label>
               <Input
@@ -414,8 +482,8 @@ export default function PendingFees() {
                 onChange={(e) => setPaymentAmount(e.target.value)}
                 placeholder="Enter amount"
               />
-              {paymentStudent && (
-                <p className="text-xs text-muted-foreground">Monthly fee must be paid in full: {formatPKR(paymentStudent.monthlyPendingAmount)}</p>
+              {currentPaymentStudent && (
+                <p className="text-xs text-muted-foreground">Monthly fee must be paid in full: {formatPKR(currentPaymentStudent.monthlyPendingAmount)}</p>
               )}
             </div>
             <div className="space-y-2">
@@ -423,13 +491,13 @@ export default function PendingFees() {
               <Input
                 type="number"
                 min={0}
-                max={paymentStudent?.pendingFeeBalance ?? 0}
+                max={currentPaymentStudent?.pendingFeeBalance ?? 0}
                 value={pendingFeePaymentAmount}
                 onChange={(e) => setPendingFeePaymentAmount(e.target.value)}
                 placeholder="0"
               />
-              {paymentStudent && (
-                <p className="text-xs text-muted-foreground">Standalone pending balance: {formatPKR(paymentStudent.pendingFeeBalance)}</p>
+              {currentPaymentStudent && (
+                <p className="text-xs text-muted-foreground">Standalone pending balance: {formatPKR(currentPaymentStudent.pendingFeeBalance)}</p>
               )}
             </div>
             <div className="space-y-2">
@@ -450,9 +518,9 @@ export default function PendingFees() {
               <Label>Notes (optional)</Label>
               <Textarea value={paymentNotes} onChange={(e) => setPaymentNotes(e.target.value)} placeholder="Any notes..." />
             </div>
-          </div>
+          </fieldset>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setPaymentOpen(false)}>Cancel</Button>
+            <Button variant="outline" disabled={submitting} onClick={() => setPaymentOpen(false)}>Cancel</Button>
             <Button onClick={handleRecordPayment} disabled={submitting}>
               {submitting ? "Saving..." : "Record Payment"}
             </Button>

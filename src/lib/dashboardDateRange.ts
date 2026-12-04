@@ -1,4 +1,5 @@
-export type DashboardDateFilterMode = "year" | "month" | "custom";
+import { formatPortalDate } from "./formatDate";
+export type DashboardDateFilterMode = "all" | "year" | "month" | "custom";
 
 export interface DashboardDateFilterValue {
   mode: DashboardDateFilterMode;
@@ -47,7 +48,29 @@ export function createDefaultDashboardDateFilter(date = new Date()): DashboardDa
   };
 }
 
-export function getDashboardDateRange(filter: DashboardDateFilterValue): DashboardDateRange {
+export function getDashboardDateRange(
+  filter: DashboardDateFilterValue,
+  allRecordDates: string[] = []
+): DashboardDateRange {
+  if (filter.mode === "all") {
+    const today = new Date();
+    const earliestDate = allRecordDates
+      .map(parseLocalDate)
+      .filter((date): date is Date => date !== null && date <= today)
+      .sort((a, b) => a.getTime() - b.getTime())[0];
+    const start = earliestDate
+      ? new Date(earliestDate.getFullYear(), earliestDate.getMonth(), 1)
+      : new Date(today.getFullYear(), today.getMonth(), 1);
+
+    return {
+      start,
+      end: today,
+      startDate: dateKey(start),
+      endDate: dateKey(today),
+      label: "All Months",
+    };
+  }
+
   if (filter.mode === "year") {
     const year = Number(filter.year) || new Date().getFullYear();
     const start = new Date(year, 0, 1);
@@ -74,7 +97,7 @@ export function getDashboardDateRange(filter: DashboardDateFilterValue): Dashboa
       end,
       startDate: dateKey(start),
       endDate: dateKey(end),
-      label: `${dateKey(start)} to ${dateKey(end)}`,
+      label: `${formatPortalDate(dateKey(start))} to ${formatPortalDate(dateKey(end))}`,
     };
   }
 

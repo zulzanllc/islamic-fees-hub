@@ -1,5 +1,7 @@
-import { useMemo, useState } from "react";
-import { useStudents, usePayments } from "@/store/useStore";
+import { DateInput } from "@/components/DateInput";
+import { formatPortalDate } from "@/lib/formatDate";
+import { useMemo, useState, useRef } from "react";
+import { useStudents, usePayments, useFeeStructures } from "@/store/useStore";
 import { Student } from "@/types";
 import { useClasses } from "@/hooks/useClasses";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -31,15 +33,16 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
-import { ChevronDown, Plus, Search, Pencil, Trash2, Download, Eye } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, Columns3, Plus, Search, Pencil, Trash2, Download, Eye } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { downloadCSV } from "@/lib/exportCsv";
 import { formatPKR } from "@/lib/currency";
+import { validatePersonName } from "@/lib/personNames";
 import { format } from "date-fns";
 import StudentCsvImport from "@/components/StudentCsvImport";
 import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
-import { getStudentPendingFeeBalance } from "@/lib/studentPendingFees";
+import { getStudentPendingFeeBalance, getStudentTotalPendingFees } from "@/lib/studentPendingFees";
 
 type StudentForm = {
   name: string;
@@ -67,22 +70,125 @@ const emptyForm: StudentForm = {
   openingDueAmount: "0",
 };
 
+type StudentSortKey =
+  | "serial"
+  | "studentCode"
+  | "name"
+  | "guardianName"
+  | "classGrade"
+  | "monthlyFee"
+  | "pendingFees"
+  | "totalPendingFees"
+  | "contact"
+  | "enrollmentDate"
+  | "leavingDate"
+  | "status";
+
+type SortDirection = "asc" | "desc";
+type StudentTableColumn = StudentSortKey | "actions";
+
+const studentTableColumns: { key: StudentTableColumn; label: string }[] = [
+  { key: "serial", label: "S.No" },
+  { key: "studentCode", label: "Code" },
+  { key: "name", label: "Name" },
+  { key: "guardianName", label: "Guardian" },
+  { key: "classGrade", label: "Class" },
+  { key: "monthlyFee", label: "Monthly Fee" },
+  { key: "pendingFees", label: "Pending Fees" },
+  { key: "contact", label: "Contact" },
+  { key: "enrollmentDate", label: "Joining Date" },
+  { key: "leavingDate", label: "Leaving Date" },
+  { key: "status", label: "Status" },
+  { key: "actions", label: "Actions" },
+];
+
+const defaultStudentTableColumns = studentTableColumns.map(({ key }) => key);
+const studentTableColumnsStorageKey = "students-table-visible-columns";
+
+interface SortableTableHeadProps {
+  label: string;
+  column: StudentSortKey;
+  sortKey: StudentSortKey;
+  sortDirection: SortDirection;
+  onSort: (column: StudentSortKey) => void;
+  className?: string;
+}
+
+function SortableTableHead({ label, column, sortKey, sortDirection, onSort, className }: SortableTableHeadProps) {
+  const isActive = sortKey === column;
+  const SortIcon = !isActive ? ArrowUpDown : sortDirection === "asc" ? ArrowUp : ArrowDown;
+
+  return (
+    <TableHead className={className} aria-sort={isActive ? (sortDirection === "asc" ? "ascending" : "descending") : "none"}>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-8 w-full justify-start gap-1 px-0 text-xs font-medium text-muted-foreground whitespace-nowrap"
+        onClick={() => onSort(column)}
+        title={`Sort ${label} ${isActive && sortDirection === "asc" ? "descending" : "ascending"}`}
+      >
+        {label}
+        <SortIcon className="h-3.5 w-3.5 shrink-0" />
+      </Button>
+    </TableHead>
+  );
+}
+
 export default function Students() {
   const { students, addStudent, bulkAddStudents, updateStudent, deleteStudent, bulkDeleteStudents } = useStudents();
   const { payments } = usePayments();
+  const { fees } = useFeeStructures();
   const { classNames } = useClasses();
   const { permissions, isAdmin } = useAuth();
   const [search, setSearch] = useState("");
   const [selectedClasses, setSelectedClasses] = useState<string[]>([]);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [savingPerson, setSavingPerson] = useState(false);
+  const savingPersonRef = useRef(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<StudentForm>(emptyForm);
   const [classSearch, setClassSearch] = useState("");
   const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
+  const [sortKey, setSortKey] = useState<StudentSortKey>("serial");
+  const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
+  const [visibleColumns, setVisibleColumns] = useState<StudentTableColumn[]>(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(studentTableColumnsStorageKey) ?? "null");
+      if (!Array.isArray(stored)) return defaultStudentTableColumns;
+      const validColumns = stored.filter((column): column is StudentTableColumn =>
+        defaultStudentTableColumns.includes(column as StudentTableColumn)
+      );
+      return validColumns.length > 0 ? validColumns : defaultStudentTableColumns;
+    } catch {
+      return defaultStudentTableColumns;
+    }
+  });
   const navigate = useNavigate();
   const canBulkDeleteStudents = isAdmin;
+  const isColumnVisible = (column: StudentTableColumn) => visibleColumns.includes(column);
 
-  const filtered = students.filter((s) => {
+  const updateVisibleColumns = (columns: StudentTableColumn[]) => {
+    setVisibleColumns(columns);
+    try {
+      localStorage.setItem(studentTableColumnsStorageKey, JSON.stringify(columns));
+    } catch {
+      // Keep the current session preference when browser storage is unavailable.
+    }
+  };
+
+  const toggleColumnVisibility = (column: StudentTableColumn) => {
+    if (isColumnVisible(column)) {
+      if (visibleColumns.length === 1) return;
+      updateVisibleColumns(visibleColumns.filter((visibleColumn) => visibleColumn !== column));
+      return;
+    }
+    updateVisibleColumns(defaultStudentTableColumns.filter(
+      (availableColumn) => availableColumn === column || visibleColumns.includes(availableColumn)
+    ));
+  };
+
+  const filtered = useMemo(() => students.filter((s) => {
     const q = search.toLowerCase();
     const matchSearch =
       s.name.toLowerCase().includes(q) ||
@@ -91,7 +197,66 @@ export default function Students() {
       s.studentCode.toLowerCase().includes(q);
     const matchClass = selectedClasses.length === 0 || selectedClasses.includes(s.classGrade);
     return matchSearch && matchClass;
-  });
+  }), [students, search, selectedClasses]);
+
+  const totalPendingFeesByStudent = useMemo(
+    () => new Map(students.map((student) => [
+      student.id,
+      getStudentTotalPendingFees(student, payments, fees),
+    ])),
+    [students, payments, fees]
+  );
+
+  const handleSort = (column: StudentSortKey) => {
+    if (sortKey === column) {
+      setSortDirection((current) => current === "asc" ? "desc" : "asc");
+      return;
+    }
+    setSortKey(column);
+    setSortDirection("asc");
+  };
+
+  const sortedStudents = useMemo(() => {
+    const originalOrder = new Map(students.map((student, index) => [student.id, index]));
+
+    const getSortValue = (student: Student): string | number | null => {
+      switch (sortKey) {
+        case "serial":
+          return originalOrder.get(student.id) ?? 0;
+        case "monthlyFee":
+          return student.monthlyFee ?? 0;
+        case "pendingFees":
+          return getStudentPendingFeeBalance(student, payments);
+        case "totalPendingFees":
+          return totalPendingFeesByStudent.get(student.id) ?? 0;
+        case "leavingDate":
+          return student.leavingDate || null;
+        default:
+          return student[sortKey];
+      }
+    };
+
+    return [...filtered].sort((a, b) => {
+      const aValue = getSortValue(a);
+      const bValue = getSortValue(b);
+      const aBlank = aValue === null || aValue === "";
+      const bBlank = bValue === null || bValue === "";
+
+      if (aBlank && !bBlank) return 1;
+      if (!aBlank && bBlank) return -1;
+
+      const comparison =
+        typeof aValue === "number" && typeof bValue === "number"
+          ? aValue - bValue
+          : String(aValue ?? "").localeCompare(String(bValue ?? ""), undefined, {
+              numeric: true,
+              sensitivity: "base",
+            });
+
+      if (comparison !== 0) return sortDirection === "asc" ? comparison : -comparison;
+      return (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0);
+    });
+  }, [filtered, students, payments, totalPendingFeesByStudent, sortKey, sortDirection]);
 
   const toggleClassFilter = (className: string) => {
     setSelectedClasses((current) =>
@@ -114,7 +279,7 @@ export default function Students() {
     return classNames.filter((className) => className.toLowerCase().includes(query));
   }, [classNames, classSearch]);
 
-  const filteredIds = filtered.map((student) => student.id);
+  const filteredIds = sortedStudents.map((student) => student.id);
   const selectedFilteredIds = selectedStudentIds.filter((id) => filteredIds.includes(id));
   const allFilteredSelected = filteredIds.length > 0 && selectedFilteredIds.length === filteredIds.length;
   const someFilteredSelected = selectedFilteredIds.length > 0 && !allFilteredSelected;
@@ -135,7 +300,9 @@ export default function Students() {
   };
 
   const handleSubmit = async () => {
-    if (!form.name || !form.classGrade) return;
+    if (savingPersonRef.current || !form.name || !form.classGrade) return;
+    const nameError = validatePersonName(form.name, students, "student", editingId ?? undefined);
+    if (nameError) { toast.error(nameError.message); return; }
     const monthlyFee = parseFloat(form.monthlyFee) || 0;
     if (monthlyFee <= 0) {
       toast.error("Monthly fee is required for each student");
@@ -146,14 +313,14 @@ export default function Students() {
       toast.error("Pending fees must be a valid amount");
       return;
     }
-    if (editingId) {
-      updateStudent(editingId, { ...form, monthlyFee, openingDueAmount });
-    } else {
-      await addStudent({ ...form, monthlyFee, openingDueAmount });
-    }
-    setForm(emptyForm);
-    setEditingId(null);
-    setDialogOpen(false);
+    savingPersonRef.current = true; setSavingPerson(true);
+    try {
+      if (editingId) await updateStudent(editingId, { ...form, monthlyFee, openingDueAmount });
+      else await addStudent({ ...form, monthlyFee, openingDueAmount });
+      setForm(emptyForm); setEditingId(null); setDialogOpen(false);
+    } catch (error: any) {
+      toast.error(error?.message || "Student could not be saved. Please try again.");
+    } finally { savingPersonRef.current = false; setSavingPerson(false); }
   };
 
   const handleEdit = (student: Student) => {
@@ -201,15 +368,15 @@ export default function Students() {
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
+    <div className="min-w-0 space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-foreground">Students</h1>
           <p className="text-sm text-muted-foreground">
             Manage student enrollment
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2 sm:justify-end">
           {canBulkDeleteStudents && selectedStudentIds.length > 0 && (
             <Button size="sm" variant="destructive" onClick={handleBulkDelete}>
               <Trash2 className="h-4 w-4 mr-1" /> Delete Selected ({selectedStudentIds.length})
@@ -219,8 +386,8 @@ export default function Students() {
             size="sm"
             variant="outline"
             onClick={() => {
-              const headers = ["S.No", "Code", "Name", "Guardian", "Class", "Monthly Fee", "Pending Fees", "Contact", "Joining Date", "Leaving Date", "Status"];
-              const rows = filtered.map((s, index) => [String(index + 1), s.studentCode, s.name, s.guardianName, s.classGrade, String(s.monthlyFee), String(getStudentPendingFeeBalance(s, payments)), s.contact, s.enrollmentDate, s.leavingDate ?? "", s.status]);
+              const headers = ["S.No", "Code", "Name", "Guardian", "Class", "Monthly Fee", "Pending Fees", "Total Pending Fees", "Contact", "Joining Date", "Leaving Date", "Status"];
+              const rows = sortedStudents.map((s, index) => [String(sortKey === "serial" && sortDirection === "desc" ? sortedStudents.length - index : index + 1), s.studentCode, s.name, s.guardianName, s.classGrade, String(s.monthlyFee), String(getStudentPendingFeeBalance(s, payments)), String(totalPendingFeesByStudent.get(s.id) ?? 0), s.contact, s.enrollmentDate, s.leavingDate ?? "", s.status]);
               downloadCSV("students.csv", headers, rows, {
                 delimiter: "\t",
                 encoding: "utf-16le",
@@ -233,6 +400,7 @@ export default function Students() {
           <Dialog
             open={dialogOpen}
             onOpenChange={(open) => {
+              if (savingPersonRef.current) return;
               setDialogOpen(open);
               if (!open) {
                 setEditingId(null);
@@ -264,9 +432,9 @@ export default function Students() {
                 />
               </div>
               <div>
-                <Label>Full Name *</Label>
+                <Label htmlFor="student-person-name">Full Name *</Label>
                 <Input
-                  value={form.name}
+                  id="student-person-name" value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                   placeholder="Student name"
                 />
@@ -332,8 +500,7 @@ export default function Students() {
               </div>
               <div>
                 <Label>Joining Date</Label>
-                <Input
-                  type="date"
+                <DateInput
                   value={form.enrollmentDate}
                   onChange={(e) =>
                     setForm({ ...form, enrollmentDate: e.target.value })
@@ -378,15 +545,14 @@ export default function Students() {
               {form.status === "inactive" && (
                 <div>
                   <Label>Leaving Date</Label>
-                  <Input
-                    type="date"
+                  <DateInput
                     value={form.leavingDate}
                     min={form.enrollmentDate}
                     onChange={(e) => setForm({ ...form, leavingDate: e.target.value })}
                   />
                 </div>
               )}
-              <Button onClick={handleSubmit} className="w-full">
+              <Button onClick={handleSubmit} className="w-full" disabled={savingPerson}>
                 {editingId ? "Update" : "Add"} Student
               </Button>
             </div>
@@ -395,8 +561,8 @@ export default function Students() {
         </div>
       </div>
 
-      <div className="flex gap-3">
-        <div className="relative flex-1 max-w-sm">
+      <div className="flex flex-col gap-3 sm:flex-row">
+        <div className="relative w-full sm:max-w-sm sm:flex-1">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
           <Input
             placeholder="Search by name, code, guardian or phone..."
@@ -407,7 +573,7 @@ export default function Students() {
         </div>
         <Popover>
           <PopoverTrigger asChild>
-            <Button variant="outline" className="w-[220px] justify-between">
+            <Button variant="outline" className="w-full justify-between sm:w-[220px]">
               <span className="truncate">{classFilterLabel}</span>
               <ChevronDown className="h-4 w-4 text-muted-foreground" />
             </Button>
@@ -448,11 +614,60 @@ export default function Students() {
             </div>
           </PopoverContent>
         </Popover>
+        <Popover>
+          <PopoverTrigger asChild>
+            <Button variant="outline" className="w-full justify-between sm:w-auto">
+              <span className="flex items-center gap-2">
+                <Columns3 className="h-4 w-4" />
+                Columns
+              </span>
+              <ChevronDown className="h-4 w-4 text-muted-foreground" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-[240px] p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <p className="text-sm font-medium">Visible columns</p>
+              {visibleColumns.length < defaultStudentTableColumns.length && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => updateVisibleColumns(defaultStudentTableColumns)}
+                >
+                  Show all
+                </Button>
+              )}
+            </div>
+            <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
+              {studentTableColumns.map((column) => {
+                const checked = isColumnVisible(column.key);
+                return (
+                  <label
+                    key={column.key}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted"
+                  >
+                    <Checkbox
+                      checked={checked}
+                      disabled={checked && visibleColumns.length === 1}
+                      onCheckedChange={() => toggleColumnVisibility(column.key)}
+                    />
+                    <span>{column.label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </PopoverContent>
+        </Popover>
       </div>
 
-      <Card>
-        <CardContent className="p-0">
-          <Table>
+      <Card className="min-w-0 overflow-hidden">
+        <CardContent className="min-w-0 p-0">
+          <Table
+            columnVisibility={false}
+            className="table-fixed [&_th]:h-10 [&_th]:px-2 [&_td]:px-2 [&_td]:py-2"
+            style={{ minWidth: `${Math.max(520, visibleColumns.length * 105 + (canBulkDeleteStudents ? 40 : 0))}px` }}
+          >
             <TableHeader>
               <TableRow>
                 {canBulkDeleteStudents && (
@@ -464,29 +679,30 @@ export default function Students() {
                     />
                   </TableHead>
                 )}
-                <TableHead>S.No</TableHead>
-                <TableHead>Code</TableHead>
-                <TableHead>Name</TableHead>
-                <TableHead>Guardian</TableHead>
-                <TableHead>Class</TableHead>
-                <TableHead>Monthly Fee</TableHead>
-                <TableHead>Pending Fees</TableHead>
-                <TableHead>Contact</TableHead>
-                <TableHead>Joining Date</TableHead>
-                <TableHead>Leaving Date</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
+                {isColumnVisible("serial") && <SortableTableHead className="w-14" label="S.No" column="serial" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("studentCode") && <SortableTableHead className="w-24" label="Code" column="studentCode" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("name") && <SortableTableHead className="w-32" label="Name" column="name" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("guardianName") && <SortableTableHead className="w-32" label="Guardian" column="guardianName" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("classGrade") && <SortableTableHead className="w-24" label="Class" column="classGrade" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("monthlyFee") && <SortableTableHead className="w-28" label="Monthly Fee" column="monthlyFee" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("pendingFees") && <SortableTableHead className="w-28" label="Pending Fees" column="pendingFees" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("totalPendingFees") && <SortableTableHead className="w-32" label="Total Pending Fees" column="totalPendingFees" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("contact") && <SortableTableHead className="w-28" label="Contact" column="contact" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("enrollmentDate") && <SortableTableHead className="w-28" label="Joining Date" column="enrollmentDate" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("leavingDate") && <SortableTableHead className="w-28" label="Leaving Date" column="leavingDate" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("status") && <SortableTableHead className="w-20" label="Status" column="status" sortKey={sortKey} sortDirection={sortDirection} onSort={handleSort} />}
+                {isColumnVisible("actions") && <TableHead className="w-28 text-right">Actions</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
-              {filtered.length === 0 ? (
+              {sortedStudents.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={canBulkDeleteStudents ? 13 : 12} className="text-center py-8 text-muted-foreground">
+                  <TableCell colSpan={visibleColumns.length + (canBulkDeleteStudents ? 1 : 0)} className="text-center py-8 text-muted-foreground">
                     No students found.
                   </TableCell>
                 </TableRow>
               ) : (
-                filtered.map((s, index) => (
+                sortedStudents.map((s, index) => (
                   <TableRow key={s.id}>
                     {canBulkDeleteStudents && (
                       <TableCell>
@@ -497,24 +713,25 @@ export default function Students() {
                         />
                       </TableCell>
                     )}
-                    <TableCell className="text-xs text-muted-foreground font-mono">{index + 1}</TableCell>
-                    <TableCell className="text-xs text-muted-foreground font-mono">{s.studentCode}</TableCell>
-                    <TableCell className="font-medium">{s.name}</TableCell>
-                    <TableCell>{s.guardianName}</TableCell>
-                    <TableCell>{s.classGrade}</TableCell>
-                    <TableCell>{s.monthlyFee ? formatPKR(s.monthlyFee) : "-"}</TableCell>
-                      <TableCell>{getStudentPendingFeeBalance(s, payments) > 0 ? formatPKR(getStudentPendingFeeBalance(s, payments)) : "-"}</TableCell>
-                    <TableCell>{s.contact}</TableCell>
-                    <TableCell>{s.enrollmentDate}</TableCell>
-                    <TableCell>{s.leavingDate ?? "-"}</TableCell>
-                    <TableCell>
+                    {isColumnVisible("serial") && <TableCell className="whitespace-nowrap text-xs font-mono text-muted-foreground">{sortKey === "serial" && sortDirection === "desc" ? sortedStudents.length - index : index + 1}</TableCell>}
+                    {isColumnVisible("studentCode") && <TableCell className="truncate whitespace-nowrap text-xs font-mono text-muted-foreground" title={s.studentCode}>{s.studentCode}</TableCell>}
+                    {isColumnVisible("name") && <TableCell className="break-words font-medium leading-5" title={s.name}>{s.name}</TableCell>}
+                    {isColumnVisible("guardianName") && <TableCell className="break-words leading-5" title={s.guardianName}>{s.guardianName}</TableCell>}
+                    {isColumnVisible("classGrade") && <TableCell className="break-words leading-5" title={s.classGrade}>{s.classGrade}</TableCell>}
+                    {isColumnVisible("monthlyFee") && <TableCell className="whitespace-nowrap">{s.monthlyFee ? formatPKR(s.monthlyFee) : "-"}</TableCell>}
+                    {isColumnVisible("pendingFees") && <TableCell className="whitespace-nowrap">{getStudentPendingFeeBalance(s, payments) > 0 ? formatPKR(getStudentPendingFeeBalance(s, payments)) : "-"}</TableCell>}
+                    {isColumnVisible("totalPendingFees") && <TableCell className="whitespace-nowrap font-medium">{(totalPendingFeesByStudent.get(s.id) ?? 0) > 0 ? formatPKR(totalPendingFeesByStudent.get(s.id) ?? 0) : "-"}</TableCell>}
+                    {isColumnVisible("contact") && <TableCell className="truncate whitespace-nowrap" title={s.contact}>{s.contact}</TableCell>}
+                    {isColumnVisible("enrollmentDate") && <TableCell className="whitespace-nowrap">{formatPortalDate(s.enrollmentDate)}</TableCell>}
+                    {isColumnVisible("leavingDate") && <TableCell className="whitespace-nowrap">{formatPortalDate(s.leavingDate, "-")}</TableCell>}
+                    {isColumnVisible("status") && <TableCell>
                       <Badge
                         variant={s.status === "active" ? "default" : "secondary"}
                       >
                         {s.status}
                       </Badge>
-                    </TableCell>
-                    <TableCell className="text-right">
+                    </TableCell>}
+                    {isColumnVisible("actions") && <TableCell className="whitespace-nowrap text-right [&_button]:h-8 [&_button]:w-8">
                       <Button
                         size="icon"
                         variant="ghost"
@@ -541,7 +758,7 @@ export default function Students() {
                           </Button>
                         </>
                       )}
-                    </TableCell>
+                    </TableCell>}
                   </TableRow>
                 ))
               )}

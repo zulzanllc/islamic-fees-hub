@@ -14,3 +14,6 @@ verify_jwt = false
 
 [functions.update-user-email]
 verify_jwt = false
+
+[functions.update-user-access]
+verify_jwt = false

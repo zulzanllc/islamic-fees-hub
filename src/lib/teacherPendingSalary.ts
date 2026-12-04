@@ -3,6 +3,9 @@ import { formatPKR } from "@/lib/currency";
 import { getProratedMonthlyAmount, isJoiningMonth } from "@/lib/proration";
 import { getEffectiveTeacherMonthlySalary } from "@/lib/teacherSalary";
 import { getTeacherLoansWithCalculatedBalance, isLoanDeductionActiveForMonth } from "@/lib/teacherLoanBalance";
+import { getAdvanceRecoveryDue, getLegacyAdvanceForMonth } from "./teacherAdvanceRecovery";
+import { format } from "date-fns";
+import { securityDue, securityMonthlyAmount, type SecuritySchedule } from "./teacherSecurityDeposit";
 
 type TeacherSalaryPayment = {
   teacherId: string;
@@ -13,12 +16,26 @@ type TeacherSalaryPayment = {
   loanDeduction?: number;
   otherDeduction?: number;
   bonusAmount?: number;
+  shortMinutes?: number;
+  attendanceDeduction?: number;
+  advanceDeductionSnapshot?: number | null;
+  securityDepositDeduction?: number;
 };
 
 type TeacherAdvancePayment = {
   teacherId: string;
   month: string;
   amount: number;
+  deductionMonth?: string | null;
+  recoveredAmount?: number;
+  dateGiven?: string;
+};
+
+type TeacherShortHoursAdjustment = {
+  teacherId: string;
+  month: string;
+  shortMinutes: number;
+  deductionAmount: number;
 };
 
 type TeacherPendingSalaryInput = {
@@ -27,7 +44,9 @@ type TeacherPendingSalaryInput = {
   salaries: TeacherSalaryPayment[];
   loans: TeacherLoan[];
   advances: TeacherAdvancePayment[];
+  shortHours?: TeacherShortHoursAdjustment[];
   annualIncrementPercentage: number;
+  securitySchedule?: SecuritySchedule | null;
 };
 
 export function getTeacherPendingSalaryDetails({
@@ -36,7 +55,9 @@ export function getTeacherPendingSalaryDetails({
   salaries,
   loans,
   advances,
+  shortHours = [],
   annualIncrementPercentage,
+  securitySchedule,
 }: TeacherPendingSalaryInput) {
   const salaryRecords = salaries.filter((salary) => salary.teacherId === teacher.id && salary.month === month);
   const recordedBaseSalary = salaryRecords.reduce(
@@ -113,31 +134,46 @@ export function getTeacherPendingSalaryDetails({
   const manualLoanAdvance = activeLoans
     .filter((loan) => loan.repaymentType === "manual")
     .reduce((sum, loan) => sum + loan.remaining, 0);
-  const recordedAdvance = advances
-    .filter((advance) => advance.teacherId === teacher.id && advance.month === month)
-    .reduce((sum, advance) => sum + advance.amount, 0);
+  const recordedAdvance = getLegacyAdvanceForMonth(advances, teacher.id, month);
   const advanceTaken = manualLoanAdvance + recordedAdvance;
   const paidAmount = salaryRecords.reduce((sum, salary) => sum + salary.netPaid, 0);
   const recordedLoanDeduction = salaryRecords.reduce((sum, salary) => sum + (salary.loanDeduction ?? 0), 0);
+  const recordedAdvanceSnapshot = salaryRecords.reduce((sum, salary) => sum + (salary.advanceDeductionSnapshot ?? 0), 0);
   const recordedOtherDeduction = salaryRecords.reduce((sum, salary) => sum + (salary.otherDeduction ?? 0), 0);
   const recordedBonusAmount = salaryRecords.reduce((sum, salary) => sum + (salary.bonusAmount ?? 0), 0);
+  const recordedSecurity = salaryRecords.reduce((sum, salary) => sum + (salary.securityDepositDeduction ?? 0), 0);
+  const recordedAttendanceDeduction = salaryRecords.reduce((sum, salary) => sum + ((salary as TeacherSalaryPayment & { attendanceDeduction?: number }).attendanceDeduction ?? 0), 0);
   const hasSalaryRecord = salaryRecords.length > 0;
+  const shortHoursAdjustment = shortHours.find((item) => item.teacherId === teacher.id && item.month === month);
+  const shortMinutes = hasSalaryRecord
+    ? salaryRecords.reduce((sum, salary) => sum + ((salary as TeacherSalaryPayment & { shortMinutes?: number }).shortMinutes ?? 0), 0)
+    : shortHoursAdjustment?.shortMinutes ?? 0;
+  const attendanceDeduction = hasSalaryRecord
+    ? recordedAttendanceDeduction
+    : shortHoursAdjustment?.deductionAmount ?? 0;
 
   const effectiveLoanDeduction = hasSalaryRecord ? recordedLoanDeduction : loanDeduction;
   const otherDeduction = hasSalaryRecord ? recordedOtherDeduction : 0;
   const effectiveAdvanceTaken = hasSalaryRecord ? 0 : advanceTaken;
-  const expectedSalary = Math.max(
+  const expectedBeforeRecovery = Math.max(
     0,
-    baseSalary + recordedBonusAmount - effectiveLoanDeduction - effectiveAdvanceTaken - otherDeduction
+    baseSalary + recordedBonusAmount - effectiveLoanDeduction - effectiveAdvanceTaken - attendanceDeduction - otherDeduction - recordedSecurity
   );
   const settledBaseAmount = hasSalaryRecord
-    ? Math.max(0, paidAmount + effectiveLoanDeduction + otherDeduction - recordedBonusAmount)
+    ? Math.max(0, paidAmount + effectiveLoanDeduction + attendanceDeduction + otherDeduction + recordedSecurity - recordedBonusAmount)
     : paidAmount;
-  const pendingAmount = hasSalaryRecord
+  const pendingBeforeRecovery = hasSalaryRecord
     ? Math.max(0, baseSalary - settledBaseAmount)
-    : Math.max(0, expectedSalary - paidAmount);
+    : Math.max(0, expectedBeforeRecovery - paidAmount);
+  const trackedAdvanceDeduction = getAdvanceRecoveryDue(advances, teacher.id, month, pendingBeforeRecovery,
+    format(new Date(), "yyyy-MM-dd"));
+  const securityRate = securityMonthlyAmount(securitySchedule, teacher.id, month, hasSalaryRecord);
+  const paymentSecurityDeduction = securityDue(securityRate, recordedSecurity, securitySchedule?.enabled ? pendingBeforeRecovery - trackedAdvanceDeduction : 0);
+  const securityShortfall = Math.max(0, securityRate - recordedSecurity - paymentSecurityDeduction);
+  const expectedSalary = Math.max(0, expectedBeforeRecovery - trackedAdvanceDeduction - paymentSecurityDeduction);
+  const pendingAmount = Math.max(0, pendingBeforeRecovery - trackedAdvanceDeduction - paymentSecurityDeduction);
   const status: "paid" | "partial" | "unpaid" =
-    pendingAmount <= 0 ? "paid" : settledBaseAmount > 0 ? "partial" : "unpaid";
+    pendingAmount <= 0 && trackedAdvanceDeduction <= 0 && paymentSecurityDeduction <= 0 ? "paid" : settledBaseAmount > 0 ? "partial" : "unpaid";
   const totalLoanRemaining = activeLoans.reduce((sum, loan) => sum + loan.remaining, 0);
 
   let estCompletion = "-";
@@ -174,9 +210,19 @@ export function getTeacherPendingSalaryDetails({
 
   return {
     teacher,
+    securityRate,
+    paymentSecurityDeduction,
+    securityDeduction: recordedSecurity + paymentSecurityDeduction,
+    securityShortfall,
     baseSalary,
-    loanDeduction: effectiveLoanDeduction,
-    advanceTaken: effectiveAdvanceTaken,
+    loanDeduction: Math.max(0,effectiveLoanDeduction - recordedAdvanceSnapshot),
+    advanceTaken: effectiveAdvanceTaken + trackedAdvanceDeduction + recordedAdvanceSnapshot,
+    trackedAdvanceDeduction,
+    paymentLoanDeduction: hasSalaryRecord ? 0 : loanDeduction,
+    paymentAdvanceDeduction: effectiveAdvanceTaken + trackedAdvanceDeduction,
+    paymentAttendanceDeduction: hasSalaryRecord ? 0 : attendanceDeduction,
+    shortMinutes,
+    attendanceDeduction,
     otherDeduction,
     expectedSalary,
     paidAmount,

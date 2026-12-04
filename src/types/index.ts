@@ -1,5 +1,8 @@
 export interface Student {
+  nameUniquenessEnforced?: boolean;
   id: string;
+  createdAt?: string | null;
+  importedAt?: string | null;
   studentCode: string;
   name: string;
   guardianName: string;
@@ -21,6 +24,7 @@ export interface FeeStructure {
 
 export interface Payment {
   id: string;
+  createdAt?: string | null;
   studentId: string;
   feeType: "tuition" | "registration";
   amountPaid: number;
@@ -56,6 +60,7 @@ export interface StudentPaymentSubmission {
 }
 
 export interface Teacher {
+  nameUniquenessEnforced?: boolean;
   id: string;
   name: string;
   contact: string;
@@ -63,9 +68,12 @@ export interface Teacher {
   joiningDate: string;
   status: "active" | "inactive";
   monthlySalary: number;
+  perMinuteSalary: number;
 }
 
 export interface TeacherLoan {
+  paymentMode?: "cash" | "online" | "bank_transfer" | null;
+  proofImageUrl?: string;
   id: string;
   teacherId: string;
   amount: number;
@@ -81,17 +89,23 @@ export interface TeacherLoan {
 }
 
 export interface TeacherSalary {
+  securityDepositDeduction?: number;
+  securityDepositRate?: number | null;
+  advanceDeductionSnapshot?: number | null;
+  advanceRecoveryAmount?: number | null;
   id: string;
   teacherId: string;
   month: string;
   baseSalary: number;
   loanDeduction: number;
   otherDeduction: number;
+  shortMinutes: number;
+  attendanceDeduction: number;
   bonusAmount: number;
   netPaid: number;
   datePaid: string;
   notes: string;
-  paymentMode: "cash" | "online";
+  paymentMode: "cash" | "online" | "bank_transfer";
   receiptUrl: string;
   proofImageUrl: string;
   customAmount: number;
@@ -106,7 +120,17 @@ export interface TeacherAttendance {
   notes: string;
 }
 
+export interface TeacherShortHours {
+  id: string;
+  teacherId: string;
+  month: string;
+  shortMinutes: number;
+  deductionAmount: number;
+  notes: string;
+}
+
 export interface TeacherSalarySettings {
+  advanceRecoveryEnabled?: boolean;
   annualIncrementPercentage: number;
 }
 

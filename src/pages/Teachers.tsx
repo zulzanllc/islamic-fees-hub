@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { DateInput } from "@/components/DateInput";
+import { formatPortalDate } from "@/lib/formatDate";
+import { useRef, useState } from "react";
+import { validatePersonName } from "@/lib/personNames";
 import { useTeachers } from "@/store/useTeacherStore";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -17,7 +20,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { downloadCSV } from "@/lib/exportCsv";
 import TeacherCsvImport from "@/components/TeacherCsvImport";
 
-const emptyForm: Omit<Teacher, "id"> = { name: "", contact: "", cnic: "", joiningDate: new Date().toISOString().slice(0, 10), status: "active", monthlySalary: 0 };
+const emptyForm: Omit<Teacher, "id"> = { name: "", contact: "", cnic: "", joiningDate: new Date().toISOString().slice(0, 10), status: "active", monthlySalary: 0, perMinuteSalary: 0 };
 
 export default function Teachers() {
   const navigate = useNavigate();
@@ -26,25 +29,28 @@ export default function Teachers() {
   const [form, setForm] = useState(emptyForm);
   const [editId, setEditId] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const [savingPerson, setSavingPerson] = useState(false);
+  const savingPersonRef = useRef(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterStatus, setFilterStatus] = useState("all");
 
   const handleSubmit = async () => {
+    if (savingPersonRef.current) return;
     if (!form.name) { toast.error("Name is required"); return; }
-    if (editId) {
-      await updateTeacher(editId, form);
-      toast.success("Teacher updated");
-    } else {
-      await addTeacher(form);
-      toast.success("Teacher added");
-    }
-    setForm(emptyForm);
-    setEditId(null);
-    setOpen(false);
+    const nameError = validatePersonName(form.name, teachers, "teacher", editId ?? undefined);
+    if (nameError) { toast.error(nameError.message); return; }
+    savingPersonRef.current = true; setSavingPerson(true);
+    try {
+      if (editId) { await updateTeacher(editId, form); toast.success("Teacher updated"); }
+      else { await addTeacher(form); toast.success("Teacher added"); }
+      setForm(emptyForm); setEditId(null); setOpen(false);
+    } catch (error: any) {
+      toast.error(error?.message || "Teacher could not be saved. Please try again.");
+    } finally { savingPersonRef.current = false; setSavingPerson(false); }
   };
 
   const startEdit = (t: Teacher) => {
-    setForm({ name: t.name, contact: t.contact, cnic: t.cnic, joiningDate: t.joiningDate, status: t.status as "active" | "inactive", monthlySalary: t.monthlySalary });
+    setForm({ name: t.name, contact: t.contact, cnic: t.cnic, joiningDate: t.joiningDate, status: t.status as "active" | "inactive", monthlySalary: t.monthlySalary, perMinuteSalary: t.perMinuteSalary ?? 0 });
     setEditId(t.id);
     setOpen(true);
   };
@@ -68,8 +74,8 @@ export default function Teachers() {
               (filterStatus === "all" || teacher.status === filterStatus) &&
               (!q || teacher.name.toLowerCase().includes(q) || teacher.contact.toLowerCase().includes(q) || teacher.cnic.toLowerCase().includes(q))
             );
-            const headers = ["S.No", "Name", "Contact", "CNIC", "Base Salary", "Joining Date", "Status"];
-            const rows = filtered.map((teacher, index) => [String(index + 1), teacher.name, teacher.contact, teacher.cnic, String(teacher.monthlySalary), teacher.joiningDate, teacher.status]);
+            const headers = ["S.No", "Name", "Contact", "CNIC", "Base Salary", "Per Minute Salary", "Joining Date", "Status"];
+            const rows = filtered.map((teacher, index) => [String(index + 1), teacher.name, teacher.contact, teacher.cnic, String(teacher.monthlySalary), String(teacher.perMinuteSalary ?? 0), teacher.joiningDate, teacher.status]);
             downloadCSV("teachers.csv", headers, rows);
             toast.success(`Exported ${filtered.length} teachers`);
           }}>
@@ -96,7 +102,7 @@ export default function Teachers() {
               return bulkAddTeachers(newTeachers);
             }} />
           )}
-          <Dialog open={open} onOpenChange={(v) => { setOpen(v); if (!v) { setForm(emptyForm); setEditId(null); } }}>
+          <Dialog open={open} onOpenChange={(v) => { if (savingPersonRef.current) return; setOpen(v); if (!v) { setForm(emptyForm); setEditId(null); } }}>
             {permissions.canEditTeachers && (
               <DialogTrigger asChild>
                 <Button size="sm"><Plus className="h-4 w-4 mr-1" /> Add Teacher</Button>
@@ -105,18 +111,19 @@ export default function Teachers() {
             <DialogContent>
               <DialogHeader><DialogTitle>{editId ? "Edit" : "Add"} Teacher</DialogTitle></DialogHeader>
               <div className="space-y-3">
-                <div><Label>Name</Label><Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
+                <div><Label htmlFor="teacher-person-name">Name</Label><Input id="teacher-person-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
                 <div><Label>Contact</Label><Input value={form.contact} onChange={(e) => setForm({ ...form, contact: e.target.value })} /></div>
                 <div><Label>CNIC</Label><Input value={form.cnic} onChange={(e) => setForm({ ...form, cnic: e.target.value })} /></div>
                 <div><Label>Base Monthly Salary</Label><Input type="number" value={form.monthlySalary} onChange={(e) => setForm({ ...form, monthlySalary: Number(e.target.value) })} /></div>
-                <div><Label>Joining Date</Label><Input type="date" value={form.joiningDate} onChange={(e) => setForm({ ...form, joiningDate: e.target.value })} /></div>
+                <div><Label>Per Minute Salary</Label><Input type="number" min={0} step="0.01" value={form.perMinuteSalary} onChange={(e) => setForm({ ...form, perMinuteSalary: Number(e.target.value) })} /></div>
+                <div><Label>Joining Date</Label><DateInput value={form.joiningDate} onChange={(e) => setForm({ ...form, joiningDate: e.target.value })} /></div>
                 <div><Label>Status</Label>
                   <Select value={form.status} onValueChange={(v: string) => setForm({ ...form, status: v as "active" | "inactive" })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
                   </Select>
                 </div>
-                <Button className="w-full" onClick={handleSubmit}>{editId ? "Update" : "Add"} Teacher</Button>
+                <Button className="w-full" onClick={handleSubmit} disabled={savingPerson}>{editId ? "Update" : "Add"} Teacher</Button>
               </div>
             </DialogContent>
           </Dialog>
@@ -151,7 +158,7 @@ export default function Teachers() {
             return filtered.length === 0 ? <p className="text-sm text-muted-foreground text-center py-8">No teachers found.</p> : (
               <Table>
                 <TableHeader><TableRow>
-                  <TableHead>S.No</TableHead><TableHead>Name</TableHead><TableHead>Contact</TableHead><TableHead>CNIC</TableHead><TableHead>Joining Date</TableHead><TableHead>Base Salary</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead>
+                  <TableHead>S.No</TableHead><TableHead>Name</TableHead><TableHead>Contact</TableHead><TableHead>CNIC</TableHead><TableHead>Joining Date</TableHead><TableHead>Base Salary</TableHead><TableHead>Per Min.</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead>
                 </TableRow></TableHeader>
                 <TableBody>
                   {filtered.map((t, index) => (
@@ -160,8 +167,9 @@ export default function Teachers() {
                       <TableCell className="font-medium">{t.name}</TableCell>
                       <TableCell>{t.contact}</TableCell>
                       <TableCell>{t.cnic}</TableCell>
-                      <TableCell>{t.joiningDate}</TableCell>
+                      <TableCell>{formatPortalDate(t.joiningDate)}</TableCell>
                       <TableCell>{formatPKR(t.monthlySalary)}</TableCell>
+                      <TableCell>{(t.perMinuteSalary ?? 0) > 0 ? formatPKR(t.perMinuteSalary) : "-"}</TableCell>
                       <TableCell><Badge variant={t.status === "active" ? "default" : "secondary"}>{t.status}</Badge></TableCell>
                       <TableCell className="text-right space-x-1">
                         <Button size="icon" variant="ghost" onClick={() => navigate(`/teachers/${t.id}`)}><Eye className="h-4 w-4" /></Button>

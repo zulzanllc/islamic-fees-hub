@@ -1,3 +1,4 @@
+import { formatPortalDate } from "@/lib/formatDate";
 import { useParams, useNavigate } from "react-router-dom";
 import { useTeachers, useTeacherSalaries, useTeacherLoans, useTeacherAttendance, useTeacherSalarySettings } from "@/store/useTeacherStore";
 import { useTeacherAdvances } from "@/store/useTeacherAdvances";
@@ -95,7 +96,7 @@ export default function TeacherDetail() {
         <Card>
           <CardContent className="pt-6">
             <p className="text-xs text-muted-foreground">Joining Date</p>
-            <p className="font-medium text-foreground">{teacher.joiningDate}</p>
+            <p className="font-medium text-foreground">{formatPortalDate(teacher.joiningDate)}</p>
           </CardContent>
         </Card>
         <Card>
@@ -181,7 +182,7 @@ export default function TeacherDetail() {
                       <TableHead>Month</TableHead>
                       <TableHead>Base</TableHead>
                       <TableHead>Loan Ded.</TableHead>
-                      <TableHead>Other Ded.</TableHead>
+                      <TableHead>Other Ded.</TableHead><TableHead>Security Deposit</TableHead>
                       <TableHead>Net Paid</TableHead>
                       <TableHead>Date</TableHead>
                       <TableHead>Mode</TableHead>
@@ -193,9 +194,9 @@ export default function TeacherDetail() {
                         <TableCell className="font-medium">{s.month}</TableCell>
                         <TableCell>{formatPKR(s.baseSalary)}</TableCell>
                         <TableCell>{formatPKR(s.loanDeduction)}</TableCell>
-                        <TableCell>{formatPKR(s.otherDeduction)}</TableCell>
+                        <TableCell>{formatPKR(s.otherDeduction)}</TableCell><TableCell>{formatPKR(s.securityDepositDeduction ?? 0)}</TableCell>
                         <TableCell className="font-semibold">{formatPKR(s.netPaid)}</TableCell>
-                        <TableCell>{s.datePaid}</TableCell>
+                        <TableCell>{formatPortalDate(s.datePaid)}</TableCell>
                         <TableCell><Badge variant="outline">{s.paymentMode}</Badge></TableCell>
                       </TableRow>
                     ))}
@@ -231,7 +232,7 @@ export default function TeacherDetail() {
                     <TableBody>
                       {teacherAdvances.map((a) => (
                         <TableRow key={a.id}>
-                          <TableCell>{a.dateIssued}</TableCell>
+                          <TableCell>{formatPortalDate(a.dateIssued)}</TableCell>
                           <TableCell>{formatPKR(a.amount)}</TableCell>
                           <TableCell className="font-semibold">{formatPKR(a.remaining)}</TableCell>
                           <TableCell>
@@ -268,7 +269,7 @@ export default function TeacherDetail() {
                   <TableBody>
                     {teacherLoans.map((l) => (
                       <TableRow key={l.id}>
-                        <TableCell>{l.dateIssued}</TableCell>
+                        <TableCell>{formatPortalDate(l.dateIssued)}</TableCell>
                         <TableCell>{formatPKR(l.amount)}</TableCell>
                         <TableCell className="font-semibold">{formatPKR(l.remaining)}</TableCell>
                         <TableCell>
@@ -303,7 +304,7 @@ export default function TeacherDetail() {
                   <TableBody>
                     {teacherAttendance.map((a) => (
                       <TableRow key={a.id}>
-                        <TableCell className="font-medium">{a.date}</TableCell>
+                        <TableCell className="font-medium">{formatPortalDate(a.date)}</TableCell>
                         <TableCell>{a.timeIn || "—"}</TableCell>
                         <TableCell>{a.timeOut || "—"}</TableCell>
                         <TableCell className="max-w-[200px] truncate">{a.notes || "—"}</TableCell>

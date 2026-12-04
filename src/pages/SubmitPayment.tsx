@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { DateInput } from "@/components/DateInput";
+import { formatPortalDate, formatPortalDateTime } from "@/lib/formatDate";
+import { useEffect, useMemo, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -21,11 +23,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Badge } from "@/components/ui/badge";
 import { usePayments, useStudentPaymentSubmissions } from "@/store/useStore";
 import { useAuth } from "@/hooks/useAuth";
+import { isStudentViewOnly } from "@/lib/studentViewAccess";
 import { formatPKR } from "@/lib/currency";
 import { formatFeeMonth } from "@/lib/formatMonth";
 import { getPaymentTotalAmount } from "@/lib/studentPendingFees";
 import { format, subMonths } from "date-fns";
-import { Pencil, Plus, Send, Trash2 } from "lucide-react";
+import { Pencil, Plus, Printer, Send, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import type { StudentPaymentSubmission } from "@/types";
 
@@ -33,8 +36,10 @@ export default function SubmitPayment() {
   const { payments } = usePayments();
   const { submissions, loading, addSubmission, updateSubmission, deleteSubmission } = useStudentPaymentSubmissions();
   const { user, permissions } = useAuth();
+  const readOnly = isStudentViewOnly(permissions);
   const [selectedMonth, setSelectedMonth] = useState(format(new Date(), "yyyy-MM"));
   const [emailFilter, setEmailFilter] = useState("");
+  const [collectorFilterInitialized, setCollectorFilterInitialized] = useState(false);
   const [open, setOpen] = useState(false);
   const [editingSubmission, setEditingSubmission] = useState<StudentPaymentSubmission | null>(null);
   const [form, setForm] = useState({
@@ -43,14 +48,14 @@ export default function SubmitPayment() {
     paymentMode: "cash",
     notes: "",
   });
-  const canViewAllPaymentRecords = permissions.canManageRoles;
 
   const monthOptions = useMemo(() => {
     const now = new Date();
-    return Array.from({ length: 18 }, (_, index) => {
+    const months = Array.from({ length: 18 }, (_, index) => {
       const month = subMonths(now, index);
       return { value: format(month, "yyyy-MM"), label: format(month, "MMMM yyyy") };
     });
+    return [{ value: "all", label: "All Months" }, ...months];
   }, []);
 
   const getSubmissionClasses = (submission: StudentPaymentSubmission) =>
@@ -63,34 +68,44 @@ export default function SubmitPayment() {
     submission.collectedByEmail ||
     (submission.collectedBy === user?.id ? user?.email : null) ||
     (submission.collectedBy ? "Unknown user" : "All collectors");
+  const isCurrentUserSubmission = (submission: StudentPaymentSubmission) =>
+    Boolean(
+      user &&
+        (submission.collectedBy === user.id ||
+          submission.submittedBy === user.id ||
+          (user.email && submission.collectedByEmail?.toLowerCase() === user.email.toLowerCase()))
+    );
+  const canEditSubmission = (submission: StudentPaymentSubmission) =>
+    !readOnly && (permissions.canManageRoles || isCurrentUserSubmission(submission));
+  const escapeHtml = (value: unknown) =>
+    String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
 
-  const visiblePayments = useMemo(
-    () =>
-      canViewAllPaymentRecords
-        ? payments
-        : payments.filter((payment) => payment.collectedBy === user?.id),
-    [payments, canViewAllPaymentRecords, user?.id]
-  );
+  useEffect(() => {
+    if (collectorFilterInitialized || !user?.email) return;
+    setEmailFilter(readOnly ? "" : user.email);
+    setCollectorFilterInitialized(true);
+  }, [collectorFilterInitialized, user?.email, readOnly]);
 
-  const visibleSubmissions = useMemo(
-    () =>
-      canViewAllPaymentRecords
-        ? submissions
-        : submissions.filter((submission) => submission.submittedBy === user?.id),
-    [submissions, canViewAllPaymentRecords, user?.id]
-  );
   const collectorQuery = emailFilter.trim().toLowerCase();
   const collectorOptions = useMemo(() => {
     const collectors = new Map<string, { id: string | null; email: string }>();
-    visiblePayments
-      .filter((payment) => payment.feeMonth === selectedMonth && payment.paymentMode === "cash")
+    if (user?.email) {
+      collectors.set(user.email.toLowerCase(), { id: user.id, email: user.email });
+    }
+    payments
+      .filter((payment) => (selectedMonth === "all" || payment.feeMonth === selectedMonth) && payment.paymentMode === "cash")
       .forEach((payment) => {
         const email = getPaymentCollectorEmail(payment);
         if (!email) return;
         collectors.set(email.toLowerCase(), { id: payment.collectedBy, email });
       });
     return Array.from(collectors.values()).sort((a, b) => a.email.localeCompare(b.email));
-  }, [visiblePayments, selectedMonth, user?.email, user?.id]);
+  }, [payments, selectedMonth, user?.email, user?.id]);
   const selectedCollector =
     collectorQuery === ""
       ? null
@@ -98,28 +113,28 @@ export default function SubmitPayment() {
 
   const totalCollected = useMemo(
     () =>
-      visiblePayments
+      payments
         .filter(
           (payment) =>
-            payment.feeMonth === selectedMonth &&
+            (selectedMonth === "all" || payment.feeMonth === selectedMonth) &&
             payment.paymentMode === "cash" &&
             (collectorQuery === "" || getPaymentCollectorEmail(payment).toLowerCase().includes(collectorQuery))
         )
         .reduce((sum, payment) => sum + getPaymentTotalAmount(payment), 0),
-    [visiblePayments, selectedMonth, collectorQuery, user?.email, user?.id]
+    [payments, selectedMonth, collectorQuery, user?.email, user?.id]
   );
 
   const monthSubmissions = useMemo(
     () =>
-      visibleSubmissions
+      submissions
         .filter(
           (submission) =>
-            submission.feeMonth === selectedMonth &&
+            (selectedMonth === "all" || submission.feeMonth === selectedMonth) &&
             submission.paymentMode === "cash" &&
             (collectorQuery === "" || getSubmissionCollectorEmail(submission).toLowerCase().includes(collectorQuery))
         )
         .sort((a, b) => new Date(b.submissionDate).getTime() - new Date(a.submissionDate).getTime()),
-    [visibleSubmissions, selectedMonth, collectorQuery, user?.email, user?.id]
+    [submissions, selectedMonth, collectorQuery, user?.email, user?.id]
   );
 
   const alreadySubmitted = monthSubmissions.reduce(
@@ -127,6 +142,7 @@ export default function SubmitPayment() {
     0
   );
   const filteredHistorySubmissions = monthSubmissions;
+  const hasEditableSubmissions = filteredHistorySubmissions.some((submission) => canEditSubmission(submission));
   const remainingToSubmit = Math.max(0, totalCollected - alreadySubmitted);
   const editableRemainingToSubmit = editingSubmission
     ? Math.max(0, totalCollected - (alreadySubmitted - editingSubmission.amountSubmitted))
@@ -146,7 +162,10 @@ export default function SubmitPayment() {
     }
   };
 
+
   const openEditDialog = (submission: StudentPaymentSubmission) => {
+    if (!canEditSubmission(submission)) return;
+    setSelectedMonth(submission.feeMonth);
     setEditingSubmission(submission);
     setForm({
       amountSubmitted: String(submission.amountSubmitted),
@@ -158,8 +177,17 @@ export default function SubmitPayment() {
   };
 
   const handleSubmit = async () => {
-    if (!permissions.canManageRoles) {
+    if (readOnly) return;
+    if (selectedMonth === "all") {
+      toast.error("Select a specific fee month before submitting");
+      return;
+    }
+    if (!editingSubmission && !permissions.canManageRoles) {
       toast.error("Only admins can submit payments");
+      return;
+    }
+    if (editingSubmission && !canEditSubmission(editingSubmission)) {
+      toast.error("You can only edit your own submissions");
       return;
     }
     const amount = Number(form.amountSubmitted);
@@ -194,8 +222,8 @@ export default function SubmitPayment() {
       notes: form.notes,
       collectedBy: selectedCollector?.id ?? editingSubmission?.collectedBy ?? null,
       collectedByEmail: selectedCollector?.email ?? editingSubmission?.collectedByEmail ?? null,
-      submittedBy: user?.id ?? null,
-      submittedByEmail: user?.email ?? null,
+      submittedBy: editingSubmission?.submittedBy ?? user?.id ?? null,
+      submittedByEmail: editingSubmission?.submittedByEmail ?? user?.email ?? null,
     };
 
     const error = editingSubmission
@@ -216,12 +244,109 @@ export default function SubmitPayment() {
   };
 
   const handleDeleteSubmission = async (submission: StudentPaymentSubmission) => {
+    if (!permissions.canManageRoles) return;
     const error = await deleteSubmission(submission.id);
     if (error) {
       toast.error(error.message || "Failed to delete submission");
       return;
     }
     toast.success(`Submission of ${formatPKR(submission.amountSubmitted)} deleted`);
+  };
+
+  const printSubmissionReceipt = (submission: StudentPaymentSubmission) => {
+    const receiptWindow = window.open("", "_blank");
+    if (!receiptWindow) {
+      toast.error("Unable to open receipt window");
+      return;
+    }
+
+    const receiptNo = `SUB-${submission.id.slice(0, 8).toUpperCase()}`;
+    const classes = getSubmissionClasses(submission);
+    const classLabel = classes.length > 0 ? classes.join(", ") : "All Classes";
+    const collectorEmail = getSubmissionCollectorEmail(submission);
+    const submittedByEmail = submission.submittedByEmail || "-";
+
+    receiptWindow.document.write(`
+      <!doctype html>
+      <html>
+        <head>
+          <title>Submission Receipt - ${escapeHtml(receiptNo)}</title>
+          <style>
+            body { font-family: Arial, sans-serif; color: #111827; margin: 0; padding: 24px; }
+            .receipt { max-width: 760px; margin: 0 auto; border: 1px solid #d1d5db; padding: 24px; }
+            .header { text-align: center; border-bottom: 2px solid #1a6b4a; padding-bottom: 16px; margin-bottom: 20px; }
+            .header h1 { margin: 0; color: #1a6b4a; font-size: 24px; }
+            .header h2 { margin: 8px 0 0; font-size: 18px; font-weight: 700; }
+            .meta { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 18px; font-size: 13px; }
+            .section-title { margin-top: 18px; font-size: 15px; font-weight: 700; }
+            table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+            td, th { border: 1px solid #d1d5db; padding: 10px; text-align: left; font-size: 14px; }
+            th { background: #f3f4f6; }
+            .amount { font-weight: 700; color: #1a6b4a; }
+            .remaining { font-weight: 700; color: #b91c1c; }
+            .notes { min-height: 48px; white-space: pre-wrap; }
+            .footer { display: flex; justify-content: space-between; margin-top: 44px; font-size: 13px; }
+            .signature { border-top: 1px solid #111827; padding-top: 8px; width: 220px; text-align: center; }
+            .print-date { text-align: center; margin-top: 28px; color: #6b7280; font-size: 12px; }
+            @media print { body { padding: 0; } .receipt { border: none; } }
+          </style>
+        </head>
+        <body>
+          <div class="receipt">
+            <div class="header">
+              <h1>Madrasa Darul Quran Education System</h1>
+              <h2>Student Fee Submission Receipt</h2>
+            </div>
+            <div class="meta">
+              <div><strong>Receipt No:</strong> ${escapeHtml(receiptNo)}</div>
+              <div><strong>Printed:</strong> ${escapeHtml(formatPortalDateTime(new Date()))}</div>
+            </div>
+
+            <div class="section-title">Submission Details</div>
+            <table>
+              <tbody>
+                <tr><td>Submission Date</td><td>${escapeHtml(formatPortalDate(submission.submissionDate))}</td></tr>
+                <tr><td>Fee Month</td><td>${escapeHtml(formatFeeMonth(submission.feeMonth))}</td></tr>
+                <tr><td>Class</td><td>${escapeHtml(classLabel)}</td></tr>
+                <tr><td>Payment Mode</td><td>${escapeHtml(submission.paymentMode.replace("_", " ").toUpperCase())}</td></tr>
+                <tr><td>Collected By</td><td>${escapeHtml(collectorEmail)}</td></tr>
+                <tr><td>Submitted By</td><td>${escapeHtml(submittedByEmail)}</td></tr>
+              </tbody>
+            </table>
+
+            <div class="section-title">Amount Breakdown</div>
+            <table>
+              <thead>
+                <tr><th>Description</th><th>Amount</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Total Collected</td><td>${escapeHtml(formatPKR(submission.totalCollectedAtSubmission))}</td></tr>
+                <tr><td>Submitted Before</td><td>${escapeHtml(formatPKR(submission.previouslySubmittedAmount))}</td></tr>
+                <tr><td>Submitted Amount</td><td class="amount">${escapeHtml(formatPKR(submission.amountSubmitted))}</td></tr>
+                <tr><td>Remaining After Submission</td><td class="remaining">${escapeHtml(formatPKR(submission.remainingAfterSubmission))}</td></tr>
+              </tbody>
+            </table>
+
+            <div class="section-title">Notes</div>
+            <table>
+              <tbody><tr><td class="notes">${escapeHtml(submission.notes || "-")}</td></tr></tbody>
+            </table>
+
+            <div class="footer">
+              <div class="signature">Submitted By</div>
+              <div class="signature">Received By</div>
+            </div>
+            <p class="print-date">Printed on: ${escapeHtml(formatPortalDateTime(new Date()))}</p>
+          </div>
+          <script>
+            window.onload = function () {
+              window.print();
+            };
+          </script>
+        </body>
+      </html>
+    `);
+    receiptWindow.document.close();
   };
 
   return (
@@ -234,7 +359,7 @@ export default function SubmitPayment() {
         <Dialog open={open} onOpenChange={handleOpenChange}>
           {permissions.canManageRoles && (
             <DialogTrigger asChild>
-              <Button size="sm" disabled={remainingToSubmit <= 0 || Boolean(collectorQuery && !selectedCollector)}>
+              <Button size="sm" disabled={selectedMonth === "all" || remainingToSubmit <= 0 || Boolean(collectorQuery && !selectedCollector)}>
                 <Plus className="h-4 w-4 mr-1" /> Add Submission
               </Button>
             </DialogTrigger>
@@ -274,8 +399,7 @@ export default function SubmitPayment() {
               </div>
               <div>
                 <Label>Submission Date</Label>
-                <Input
-                  type="date"
+                <DateInput
                   value={form.submissionDate}
                   onChange={(event) => setForm({ ...form, submissionDate: event.target.value })}
                 />
@@ -378,14 +502,15 @@ export default function SubmitPayment() {
                   <TableHead>Remaining After</TableHead>
                   <TableHead>Mode</TableHead>
                   <TableHead>Collected By</TableHead>
+                  <TableHead>Submitted By</TableHead>
                   <TableHead>Notes</TableHead>
-                  {permissions.canManageRoles && <TableHead className="text-right">Actions</TableHead>}
+                  <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {filteredHistorySubmissions.map((submission) => (
                   <TableRow key={submission.id}>
-                    <TableCell>{submission.submissionDate}</TableCell>
+                    <TableCell>{formatPortalDate(submission.submissionDate)}</TableCell>
                     <TableCell>{formatFeeMonth(submission.feeMonth)}</TableCell>
                     <TableCell>
                       {getSubmissionClasses(submission).length > 0
@@ -404,43 +529,51 @@ export default function SubmitPayment() {
                     <TableCell className="text-muted-foreground text-xs">
                       {getSubmissionCollectorEmail(submission)}
                     </TableCell>
+                    <TableCell className="text-muted-foreground text-xs">
+                      {submission.submittedByEmail || "-"}
+                    </TableCell>
                     <TableCell className="text-muted-foreground">{submission.notes || "-"}</TableCell>
-                    {permissions.canManageRoles && (
-                      <TableCell className="text-right whitespace-nowrap">
-                        <Button variant="ghost" size="icon" onClick={() => openEditDialog(submission)} title="Edit Submission">
-                          <Pencil className="h-4 w-4" />
+                    <TableCell className="text-right whitespace-nowrap">
+                        <Button variant="ghost" size="icon" onClick={() => printSubmissionReceipt(submission)} title="Print Submission Receipt">
+                          <Printer className="h-4 w-4" />
                         </Button>
-                        <AlertDialog>
-                          <AlertDialogTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="text-destructive hover:text-destructive"
-                              title="Delete Submission"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
-                          </AlertDialogTrigger>
-                          <AlertDialogContent>
-                            <AlertDialogHeader>
-                              <AlertDialogTitle>Delete Submission</AlertDialogTitle>
-                              <AlertDialogDescription>
-                                This will permanently delete the {formatPKR(submission.amountSubmitted)} submission for {formatFeeMonth(submission.feeMonth)}. The amount will return to the remaining balance.
-                              </AlertDialogDescription>
-                            </AlertDialogHeader>
-                            <AlertDialogFooter>
-                              <AlertDialogCancel>Cancel</AlertDialogCancel>
-                              <AlertDialogAction
-                                onClick={() => handleDeleteSubmission(submission)}
-                                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                        {canEditSubmission(submission) && (
+                          <Button variant="ghost" size="icon" onClick={() => openEditDialog(submission)} title="Edit Submission">
+                            <Pencil className="h-4 w-4" />
+                          </Button>
+                        )}
+                        {permissions.canManageRoles && (
+                          <AlertDialog>
+                            <AlertDialogTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="text-destructive hover:text-destructive"
+                                title="Delete Submission"
                               >
-                                Delete
-                              </AlertDialogAction>
-                            </AlertDialogFooter>
-                          </AlertDialogContent>
-                        </AlertDialog>
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </AlertDialogTrigger>
+                            <AlertDialogContent>
+                              <AlertDialogHeader>
+                                <AlertDialogTitle>Delete Submission</AlertDialogTitle>
+                                <AlertDialogDescription>
+                                  This will permanently delete the {formatPKR(submission.amountSubmitted)} submission for {formatFeeMonth(submission.feeMonth)}. The amount will return to the remaining balance.
+                                </AlertDialogDescription>
+                              </AlertDialogHeader>
+                              <AlertDialogFooter>
+                                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                                <AlertDialogAction
+                                  onClick={() => handleDeleteSubmission(submission)}
+                                  className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                                >
+                                  Delete
+                                </AlertDialogAction>
+                              </AlertDialogFooter>
+                            </AlertDialogContent>
+                          </AlertDialog>
+                        )}
                       </TableCell>
-                    )}
                   </TableRow>
                 ))}
               </TableBody>

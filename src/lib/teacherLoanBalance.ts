@@ -1,4 +1,5 @@
 import type { TeacherLoan } from "@/types";
+import { getSalaryAdvanceDeduction } from "./teacherAdvanceRecovery";
 
 type SalaryDeductionRecord = {
   teacherId: string;
@@ -6,12 +7,14 @@ type SalaryDeductionRecord = {
   datePaid?: string;
   baseSalary?: number;
   loanDeduction?: number;
+  advanceDeductionSnapshot?: number | null;
 };
 
 type AdvanceRecord = {
   teacherId: string;
   month: string;
   amount: number;
+  deductionMonth?: string | null;
 };
 
 function recordDateKey(record: SalaryDeductionRecord) {
@@ -65,9 +68,7 @@ export function getTeacherLoansWithCalculatedBalance(
     .sort((first, second) => recordDateKey(first).localeCompare(recordDateKey(second)));
 
   salaryRecords.forEach((salary) => {
-    const advanceForMonth = advances
-      .filter((advance) => advance.teacherId === salary.teacherId && advance.month === salary.month)
-      .reduce((sum, advance) => sum + advance.amount, 0);
+    const advanceForMonth = getSalaryAdvanceDeduction(salary, advances);
     let loanDeduction = Math.max(0, (salary.loanDeduction ?? 0) - advanceForMonth);
     if (loanDeduction <= 0) return;
 

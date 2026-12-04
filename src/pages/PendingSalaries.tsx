@@ -1,5 +1,8 @@
-import { useMemo, useState } from "react";
+import { formatPortalDate } from "@/lib/formatDate";
+import { useMemo, useState, useRef } from "react";
+import { useTeacherSecurity } from "@/hooks/useTeacherSecurity";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Table } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -7,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
-import { useTeachers, useTeacherSalaries, useTeacherLoans, useTeacherSalarySettings } from "@/store/useTeacherStore";
+import { useTeachers, useTeacherSalaries, useTeacherLoans, useTeacherSalarySettings, useTeacherShortHours } from "@/store/useTeacherStore";
 import { useTeacherAdvances } from "@/store/useTeacherAdvances";
 import { formatPKR } from "@/lib/currency";
 import { format, subMonths } from "date-fns";
@@ -21,11 +24,13 @@ import { useAuth } from "@/hooks/useAuth";
 import ProofUpload from "@/components/ProofUpload";
 
 export default function PendingSalaries() {
+  const { schedule: securitySchedule, loading: securityLoading, refresh: refreshSecurity } = useTeacherSecurity();
   const { teachers } = useTeachers();
-  const { salaries, addSalary } = useTeacherSalaries();
+  const { salaries, addSalary, loading: salariesLoading } = useTeacherSalaries();
   const { loans } = useTeacherLoans();
-  const { settings } = useTeacherSalarySettings();
-  const { advances } = useTeacherAdvances();
+  const { settings, loading: settingsLoading } = useTeacherSalarySettings();
+  const { shortHours } = useTeacherShortHours();
+  const { advances, fetchAdvances, loading: advancesLoading } = useTeacherAdvances();
   const { permissions } = useAuth();
   const teachersOnlyAccess =
     permissions.canViewTeachers &&
@@ -45,6 +50,8 @@ export default function PendingSalaries() {
     baseSalary: number;
     advanceTaken: number;
     otherDeduction: number;
+    shortMinutes: number;
+    attendanceDeduction: number;
     expectedSalary: number;
     paidAmount: number;
     prorated: boolean;
@@ -56,12 +63,21 @@ export default function PendingSalaries() {
       deduction: number;
     }>;
     totalLoanRemaining: number;
+    trackedAdvanceDeduction: number;
+    paymentLoanDeduction: number;
+    paymentAdvanceDeduction: number;
+    paymentAttendanceDeduction: number;
+    paymentSecurityDeduction: number;
+    securityRate: number;
+    securityEnrolled: boolean;
   } | null>(null);
   const [payAmount, setPayAmount] = useState("");
   const [payMode, setPayMode] = useState("cash");
   const [payNotes, setPayNotes] = useState("");
   const [payProofUrl, setPayProofUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submittingPayment = useRef(false);
+  const salaryRequestId = useRef<string>();
 
   const openPayDialog = (teacher: Teacher, pendingDetails: NonNullable<typeof pendingData>[number]) => {
     setPayTeacher({
@@ -71,12 +87,22 @@ export default function PendingSalaries() {
       baseSalary: pendingDetails.baseSalary,
       advanceTaken: pendingDetails.advanceTaken,
       otherDeduction: pendingDetails.otherDeduction,
+      shortMinutes: pendingDetails.shortMinutes,
+      attendanceDeduction: pendingDetails.attendanceDeduction,
       expectedSalary: pendingDetails.expectedSalary,
       paidAmount: pendingDetails.paidAmount,
       prorated: pendingDetails.prorated,
       estCompletion: pendingDetails.estCompletion,
       loanBreakdown: pendingDetails.loanBreakdown,
       totalLoanRemaining: pendingDetails.totalLoanRemaining,
+      trackedAdvanceDeduction: pendingDetails.trackedAdvanceDeduction,
+      paymentLoanDeduction: pendingDetails.paymentLoanDeduction,
+      paymentAdvanceDeduction: pendingDetails.paymentAdvanceDeduction,
+      paymentAttendanceDeduction: pendingDetails.paymentAttendanceDeduction,
+      paymentSecurityDeduction: pendingDetails.paymentSecurityDeduction,
+      securityRate: pendingDetails.securityRate,
+      securityEnrolled: !!securitySchedule?.months.some(m => m.teacher_id === teacher.id && m.month === selectedMonth)
+        || (!!securitySchedule?.enabled && selectedMonth >= securitySchedule.start_month && !salaries.some(s => s.teacherId === teacher.id && s.month === selectedMonth)),
     });
     setPayAmount(String(pendingDetails.pendingAmount));
     setPayMode("cash");
@@ -86,9 +112,10 @@ export default function PendingSalaries() {
   };
 
   const handlePaySalary = async () => {
+    if (submittingPayment.current || salariesLoading || settingsLoading || advancesLoading || securityLoading) return;
     if (!payTeacher || !payAmount) return;
     const amount = Number(payAmount);
-    if (isNaN(amount) || amount <= 0) {
+    if (!Number.isFinite(amount) || amount < 0 || (amount === 0 && payTeacher.trackedAdvanceDeduction <= 0 && payTeacher.paymentSecurityDeduction <= 0)) {
       toast.error("Enter a valid amount");
       return;
     }
@@ -100,28 +127,42 @@ export default function PendingSalaries() {
       toast.error(`Maximum payable amount is ${formatPKR(payTeacher.pending)} (advance salary already deducted)`);
       return;
     }
+    submittingPayment.current = true;
     setSubmitting(true);
     try {
+      salaryRequestId.current ??= crypto.randomUUID();
       await addSalary({
         teacherId: payTeacher.teacher.id,
         month: selectedMonth,
         baseSalary: payTeacher.baseSalary,
-        loanDeduction: payTeacher.loanDeduction + payTeacher.advanceTaken,
+        loanDeduction: settings.advanceRecoveryEnabled !== undefined
+          ? payTeacher.paymentLoanDeduction + payTeacher.paymentAdvanceDeduction
+          : payTeacher.loanDeduction + payTeacher.advanceTaken,
         otherDeduction: 0,
+        shortMinutes: payTeacher.shortMinutes,
+        attendanceDeduction: settings.advanceRecoveryEnabled !== undefined ? payTeacher.paymentAttendanceDeduction : payTeacher.attendanceDeduction,
         bonusAmount: 0,
         netPaid: amount,
         datePaid: format(new Date(), "yyyy-MM-dd"),
         notes: payNotes,
-        paymentMode: payMode as "cash" | "online",
+        paymentMode: payMode as "cash" | "online" | "bank_transfer",
         receiptUrl: "",
         proofImageUrl: payProofUrl,
         customAmount: amount !== payTeacher.pending ? amount : 0,
-      });
+        ...(payTeacher.securityEnrolled ? { securityDepositDeduction: payTeacher.paymentSecurityDeduction, securityDepositRate: payTeacher.securityRate } : {}),
+        ...(settings.advanceRecoveryEnabled !== undefined ? { advanceDeductionSnapshot: payTeacher.paymentAdvanceDeduction,
+          advanceRecoveryAmount: payTeacher.trackedAdvanceDeduction } : {}),
+      }, salaryRequestId.current);
+      await fetchAdvances?.().catch(() => undefined);
+      await refreshSecurity();
       toast.success(`Salary of ${formatPKR(amount)} paid to ${payTeacher.teacher.name}`);
+      salaryRequestId.current = undefined;
       setPayOpen(false);
-    } catch {
-      toast.error("Failed to record salary payment");
+    } catch (error) {
+      const detail = error && typeof error === "object" && "message" in error ? String(error.message) : "Please try again.";
+      toast.error(`Salary was not confirmed. ${detail}`);
     } finally {
+      submittingPayment.current = false;
       setSubmitting(false);
     }
   };
@@ -148,7 +189,9 @@ export default function PendingSalaries() {
           salaries,
           loans,
           advances,
+          shortHours,
           annualIncrementPercentage: settings.annualIncrementPercentage,
+          securitySchedule,
         })
       )
       .filter((d) => d.status !== "paid")
@@ -163,7 +206,7 @@ export default function PendingSalaries() {
           teacher.joiningDate.toLowerCase().includes(query)
         );
       });
-  }, [activeTeachers, salaries, loans, advances, selectedMonth, settings.annualIncrementPercentage, searchQuery]);
+  }, [activeTeachers, salaries, loans, advances, shortHours, selectedMonth, settings.annualIncrementPercentage, searchQuery, securitySchedule]);
 
   const totalPending = pendingData.reduce((s, d) => s + d.pendingAmount, 0);
 
@@ -179,10 +222,10 @@ export default function PendingSalaries() {
             const monthLabel = monthOptions.find(m => m.value === selectedMonth)?.label ?? selectedMonth;
             downloadCSV(
               `pending-salaries-${selectedMonth}.csv`,
-              ["S.No", "Teacher", "Contact", "CNIC", "Joining Date", "Base Salary", "Loan Deduction", "Advance Deduction", "Other Deduction", "Net Expected", "Paid", "Pending", "Status"],
-              pendingData.map(({ teacher, baseSalary, loanDeduction, advanceTaken, otherDeduction, expectedSalary, paidAmount, pendingAmount, status }, index) => [
+              ["S.No", "Teacher", "Contact", "CNIC", "Joining Date", "Base Salary", "Loan Deduction", "Advance Deduction", "Security Deposit Deduction", "Short Hours Deduction", "Other Deduction", "Net Expected", "Paid", "Pending", "Status"],
+              pendingData.map(({ teacher, baseSalary, loanDeduction, advanceTaken, securityDeduction, attendanceDeduction, otherDeduction, expectedSalary, paidAmount, pendingAmount, status }, index) => [
                 String(index + 1), teacher.name, teacher.contact, teacher.cnic, teacher.joiningDate,
-                String(baseSalary), String(loanDeduction), String(advanceTaken), String(otherDeduction), String(expectedSalary),
+                String(baseSalary), String(loanDeduction), String(advanceTaken), String(securityDeduction), String(attendanceDeduction), String(otherDeduction), String(expectedSalary),
                 String(paidAmount), String(pendingAmount), status === "partial" ? "Partial" : "Unpaid",
               ])
             );
@@ -251,8 +294,7 @@ export default function PendingSalaries() {
           {pendingData.length === 0 ? (
             <p className="text-sm text-muted-foreground py-8 text-center">All teachers have been paid for this month! 🎉</p>
           ) : (
-            <div className="max-h-[70vh] overflow-auto rounded-md border border-border">
-              <table className="w-full text-sm">
+            <Table className="w-full text-sm border border-border">
                 <thead>
                   <tr className="border-b border-border">
                     <th className="sticky top-0 z-10 bg-background text-left py-3 px-2 font-medium text-muted-foreground">S.No</th>
@@ -261,7 +303,8 @@ export default function PendingSalaries() {
                     <th className="sticky top-0 z-10 bg-background text-left py-3 px-2 font-medium text-muted-foreground">Joining Date</th>
                      <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Base Salary</th>
                      <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Loan Ded.</th>
-                     <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Advance Ded.</th>
+                     <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Advance Ded.</th><th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Security Deposit</th>
+                     <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Short Ded.</th>
                      <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Other Ded.</th>
                      <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Est. Completion</th>
                      <th className="sticky top-0 z-10 bg-background text-right py-3 px-2 font-medium text-muted-foreground">Net Expected</th>
@@ -273,7 +316,7 @@ export default function PendingSalaries() {
                 </thead>
                 <tbody>
                    {pendingData.map((details, index) => {
-                     const { teacher, baseSalary, loanDeduction, advanceTaken, otherDeduction, expectedSalary, paidAmount, pendingAmount, status, estCompletion, prorated } = details;
+                     const { teacher, baseSalary, loanDeduction, advanceTaken, shortMinutes, attendanceDeduction, otherDeduction, expectedSalary, paidAmount, pendingAmount, status, estCompletion, prorated } = details;
                      return (
                      <tr key={teacher.id} className="border-b border-border last:border-0 hover:bg-muted/50">
                        <td className="py-3 px-2 text-xs text-muted-foreground font-mono">{index + 1}</td>
@@ -288,13 +331,22 @@ export default function PendingSalaries() {
                          <p className="text-xs text-muted-foreground">{teacher.cnic}</p>
                        </td>
                        <td className="py-3 px-2">{teacher.contact}</td>
-                       <td className="py-3 px-2">{teacher.joiningDate}</td>
+                       <td className="py-3 px-2">{formatPortalDate(teacher.joiningDate)}</td>
                        <td className="py-3 px-2 text-right">
                          {formatPKR(baseSalary)}
                          {prorated && <p className="text-xs text-muted-foreground">Prorated</p>}
                        </td>
                        <td className="py-3 px-2 text-right">{loanDeduction > 0 ? formatPKR(loanDeduction) : "—"}</td>
                        <td className="py-3 px-2 text-right">{advanceTaken > 0 ? formatPKR(advanceTaken) : "—"}</td>
+                       <td className="py-3 px-2 text-right">{formatPKR(details.securityDeduction)}{details.securityShortfall > 0 && <p className="text-xs text-muted-foreground">Shortfall: {formatPKR(details.securityShortfall)}</p>}</td>
+                       <td className="py-3 px-2 text-right">
+                         {attendanceDeduction > 0 ? (
+                           <>
+                             {formatPKR(attendanceDeduction)}
+                             {shortMinutes > 0 && <p className="text-xs text-muted-foreground">{shortMinutes} min</p>}
+                           </>
+                         ) : "-"}
+                       </td>
                        <td className="py-3 px-2 text-right">{otherDeduction > 0 ? formatPKR(otherDeduction) : "—"}</td>
                        <td className="py-3 px-2 text-right text-xs text-muted-foreground">{estCompletion}</td>
                       <td className="py-3 px-2 text-right">{formatPKR(expectedSalary)}</td>
@@ -315,14 +367,13 @@ export default function PendingSalaries() {
                     </tr>
                   )})}
                 </tbody>
-              </table>
-            </div>
+            </Table>
           )}
         </CardContent>
       </Card>
 
       {/* Pay Salary Dialog */}
-      <Dialog open={payOpen} onOpenChange={setPayOpen}>
+      <Dialog open={payOpen} onOpenChange={value => { if (!submittingPayment.current) setPayOpen(value); }}>
         <DialogContent className="max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Pay Salary</DialogTitle>
@@ -333,6 +384,7 @@ export default function PendingSalaries() {
           <div className="space-y-4">
             {payTeacher && (
               <div className="bg-muted p-3 rounded-md text-sm space-y-2">
+                {payTeacher.securityEnrolled && <p>Security Deposit Deduction: <strong>{formatPKR(payTeacher.paymentSecurityDeduction)}</strong></p>}
                 <p>
                   Base Salary: <strong>{formatPKR(payTeacher.baseSalary)}</strong>
                   {payTeacher.prorated && (
@@ -348,6 +400,14 @@ export default function PendingSalaries() {
                   Advance Already Paid: <strong className="text-destructive">
                     {payTeacher.advanceTaken > 0 ? `-${formatPKR(payTeacher.advanceTaken)}` : "—"}
                   </strong>
+                </p>
+                <p>
+                  Short Hours Deduction: <strong className="text-destructive">
+                    {payTeacher.attendanceDeduction > 0 ? `-${formatPKR(payTeacher.attendanceDeduction)}` : "-"}
+                  </strong>
+                  {payTeacher.shortMinutes > 0 && (
+                    <span className="text-xs text-muted-foreground"> ({payTeacher.shortMinutes} minutes)</span>
+                  )}
                 </p>
                 <p>
                   Other Deduction: <strong className="text-destructive">
@@ -410,7 +470,7 @@ export default function PendingSalaries() {
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="cash">Cash</SelectItem>
-                  <SelectItem value="online">Online</SelectItem>
+                  <SelectItem value="online">Online</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -427,8 +487,8 @@ export default function PendingSalaries() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setPayOpen(false)}>Cancel</Button>
-            <Button onClick={handlePaySalary} disabled={submitting}>
+            <Button variant="outline" disabled={submitting} onClick={() => setPayOpen(false)}>Cancel</Button>
+            <Button onClick={handlePaySalary} disabled={submitting || salariesLoading || settingsLoading || advancesLoading || securityLoading}>
               {submitting ? "Saving..." : "Pay Salary"}
             </Button>
           </DialogFooter>

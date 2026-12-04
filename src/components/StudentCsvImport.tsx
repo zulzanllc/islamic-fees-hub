@@ -159,6 +159,7 @@ export default function StudentCsvImport({ onImport }: Props) {
   const [parsed, setParsed] = useState<CsvStudent[]>([]);
   const [errors, setErrors] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
+  const importingRef = useRef(false);
   const [done, setDone] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -285,19 +286,19 @@ export default function StudentCsvImport({ onImport }: Props) {
   };
 
   const handleImport = async () => {
-    setImporting(true);
-    const err = await onImport(parsed);
-    setImporting(false);
-    if (!err) {
-      setDone(true);
-      setParsed([]);
-    } else {
-      setErrors((prev) => [...prev, `Import error: ${err.message}`]);
-    }
+    if (importingRef.current) return;
+    importingRef.current = true; setImporting(true);
+    try {
+      const err = await onImport(parsed);
+      if (err) { setErrors(prev => [...prev, `Import error: ${err.message || "Import was not completed"}`]); return; }
+      setDone(true); setParsed([]);
+    } catch (error: any) {
+      setErrors(prev => [...prev, `Import error: ${error?.message || "Import was not completed"}`]);
+    } finally { importingRef.current = false; setImporting(false); }
   };
 
   return (
-    <Dialog open={open} onOpenChange={(nextOpen) => { setOpen(nextOpen); if (!nextOpen) { reset(); clearSelectedFile(); } }}>
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (importingRef.current) return; setOpen(nextOpen); if (!nextOpen) { reset(); clearSelectedFile(); } }}>
       <DialogTrigger asChild>
         <Button size="sm" variant="outline">
           <Upload className="h-4 w-4 mr-1" /> Import CSV

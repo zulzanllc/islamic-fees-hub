@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useAuth } from "@/hooks/useAuth";
 import { useStudents } from "@/store/useStore";
 import { useClasses } from "@/hooks/useClasses";
 import { formatPKR } from "@/lib/currency";
@@ -27,6 +28,9 @@ import { toast } from "@/hooks/use-toast";
 import { Settings as SettingsIcon, TrendingUp, Plus, Trash2, GraduationCap, Pencil } from "lucide-react";
 
 export default function Settings() {
+  const { permissions } = useAuth();
+  const canEditClasses = permissions.canEditStudents;
+  const canEditFees = permissions.canEditStudents && permissions.canEditFees;
   const { students, updateStudent } = useStudents();
   const { classes, classNames, addClass, deleteClass, updateClass } = useClasses();
   const [increaseType, setIncreaseType] = useState<"percentage" | "fixed">("percentage");
@@ -60,6 +64,7 @@ export default function Settings() {
   });
 
   const handleApply = async () => {
+    if (!canEditFees) return;
     const val = parseFloat(increaseValue);
     if (!val || val <= 0) {
       toast({ title: "Invalid value", description: "Please enter a valid increase amount.", variant: "destructive" });
@@ -74,21 +79,26 @@ export default function Settings() {
       return;
     }
 
-    for (const student of affectedStudents) {
-      const newAmount = getNewAmount(student.monthlyFee);
-      await updateStudent(student.id, { monthlyFee: newAmount });
-    }
+    try {
+      for (const student of affectedStudents) {
+        const newAmount = getNewAmount(student.monthlyFee);
+        await updateStudent(student.id, { monthlyFee: newAmount });
+      }
 
-    toast({
-      title: "Fees updated",
-      description: `${affectedStudents.length} student fee(s) increased effective from ${effectiveMonth}.`,
-    });
-    setIncreaseValue("");
-    setEffectiveMonth("");
-    setSelectedClasses([]);
+      toast({
+        title: "Fees updated",
+        description: `${affectedStudents.length} student fee(s) increased effective from ${effectiveMonth}.`,
+      });
+      setIncreaseValue("");
+      setEffectiveMonth("");
+      setSelectedClasses([]);
+    } catch (error: any) {
+      toast({ title: "Fee update stopped", description: error?.message || "Please review the affected students before retrying.", variant: "destructive" });
+    }
   };
 
   const handleAddClass = async () => {
+    if (!canEditClasses) return;
     if (!newClassName.trim()) return;
     const error = await addClass(newClassName);
     if (error) {
@@ -100,6 +110,7 @@ export default function Settings() {
   };
 
   const handleDeleteClass = async (id: string, name: string) => {
+    if (!canEditClasses) return;
     if (!window.confirm(`Delete class "${name}"? Students in this class won't be affected.`)) return;
     const error = await deleteClass(id);
     if (error) {
@@ -110,6 +121,7 @@ export default function Settings() {
   };
 
   const handleUpdateClass = async (id: string) => {
+    if (!canEditClasses) return;
     if (!editClassName.trim()) return;
     const error = await updateClass(id, editClassName);
     if (error) {
@@ -140,7 +152,7 @@ export default function Settings() {
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="flex gap-2">
+          {canEditClasses && <div className="flex gap-2">
             <Input
               value={newClassName}
               onChange={(e) => setNewClassName(e.target.value)}
@@ -150,19 +162,19 @@ export default function Settings() {
             <Button onClick={handleAddClass} size="sm">
               <Plus className="h-4 w-4 mr-1" /> Add
             </Button>
-          </div>
+          </div>}
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>#</TableHead>
                 <TableHead>Class Name</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
+                {canEditClasses && <TableHead className="text-right">Actions</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
               {classes.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={3} className="text-center py-4 text-muted-foreground">
+                  <TableCell colSpan={canEditClasses ? 3 : 2} className="text-center py-4 text-muted-foreground">
                     No classes added yet.
                   </TableCell>
                 </TableRow>
@@ -171,7 +183,7 @@ export default function Settings() {
                   <TableRow key={c.id}>
                     <TableCell className="text-muted-foreground">{i + 1}</TableCell>
                     <TableCell>
-                      {editingClassId === c.id ? (
+                      {canEditClasses && editingClassId === c.id ? (
                         <div className="flex gap-2">
                           <Input
                             value={editClassName}
@@ -186,14 +198,14 @@ export default function Settings() {
                         <span className="font-medium">{c.name}</span>
                       )}
                     </TableCell>
-                    <TableCell className="text-right">
+                    {canEditClasses && <TableCell className="text-right">
                       <Button size="icon" variant="ghost" onClick={() => { setEditingClassId(c.id); setEditClassName(c.name); }}>
                         <Pencil className="h-4 w-4" />
                       </Button>
                       <Button size="icon" variant="ghost" onClick={() => handleDeleteClass(c.id, c.name)}>
                         <Trash2 className="h-4 w-4 text-destructive" />
                       </Button>
-                    </TableCell>
+                    </TableCell>}
                   </TableRow>
                 ))
               )}
@@ -203,7 +215,7 @@ export default function Settings() {
       </Card>
 
       {/* Bulk Fee Increase */}
-      <Card>
+      {canEditFees ? <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <TrendingUp className="h-5 w-5" /> Bulk Fee Increase
@@ -309,7 +321,17 @@ export default function Settings() {
             Apply Fee Increase
           </Button>
         </CardContent>
-      </Card>
+      </Card> : <Card>
+        <CardHeader><CardTitle className="text-lg">Student Fees</CardTitle></CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader><TableRow><TableHead>Student</TableHead><TableHead>Class</TableHead><TableHead className="text-right">Monthly Fee</TableHead></TableRow></TableHeader>
+            <TableBody>{students.map((student) => <TableRow key={student.id}>
+              <TableCell>{student.name}</TableCell><TableCell>{student.classGrade}</TableCell><TableCell className="text-right">{formatPKR(student.monthlyFee)}</TableCell>
+            </TableRow>)}</TableBody>
+          </Table>
+        </CardContent>
+      </Card>}
     </div>
   );
 }

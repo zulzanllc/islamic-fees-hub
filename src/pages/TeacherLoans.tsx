@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { formatPortalDate } from "@/lib/formatDate";
+import { DateInput } from "@/components/DateInput";
+import { useMemo, useRef, useState } from "react";
 import { useTeachers, useTeacherLoans } from "@/store/useTeacherStore";
 import { useTeacherSalaries } from "@/store/useTeacherStore";
 import { useTeacherAdvances } from "@/store/useTeacherAdvances";
@@ -13,11 +15,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
-import { Gift, Plus, Search, Trash2, Pencil, Printer } from "lucide-react";
+import { Gift, Plus, Search, Trash2, Pencil, Printer, RotateCcw } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { toast } from "sonner";
 import { format } from "date-fns";
 import { formatPKR } from "@/lib/currency";
+import { formatFeeMonth } from "@/lib/formatMonth";
 import { useAuth } from "@/hooks/useAuth";
 import ProofUpload from "@/components/ProofUpload";
 import { getTeacherLoansWithCalculatedBalance } from "@/lib/teacherLoanBalance";
@@ -32,13 +36,22 @@ export default function TeacherLoans() {
   const { advances } = useTeacherAdvances();
   const { bonuses, loading: bonusesLoading, addBonus, deleteBonus } = useTeacherBonuses();
   const { permissions } = useAuth();
+  const currentMonth = format(new Date(), "yyyy-MM");
   const [open, setOpen] = useState(false);
+  const [loanSubmitting, setLoanSubmitting] = useState(false);
+  const loanSubmitLock = useRef(false);
+  const loanRequest = useRef<{ id: string; fingerprint: string }>();
   const [bonusOpen, setBonusOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [filterMonth, setFilterMonth] = useState("all");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
   const [bonusTeacherSearch, setBonusTeacherSearch] = useState("");
   const [loanTeacherSearch, setLoanTeacherSearch] = useState("");
   const [form, setForm] = useState({
+    paymentMode: "cash",
+    proofImageUrl: "",
     teacherId: "",
     amount: 0,
     notes: "",
@@ -60,7 +73,9 @@ export default function TeacherLoans() {
   const [editingLoanId, setEditingLoanId] = useState<string | null>(null);
 
   const handleSubmit = async () => {
-    if (!form.teacherId || form.amount <= 0) { toast.error("Select teacher and enter amount"); return; }
+    if (loanSubmitLock.current) return;
+    if (!form.teacherId || !Number.isFinite(form.amount) || form.amount <= 0 || form.amount >= 1e13 || Math.round(form.amount * 100) / 100 !== form.amount) { toast.error("Select a teacher and enter a positive amount with at most two decimal places, below 10 trillion."); return; }
+    if (form.paymentMode === "online" && !form.proofImageUrl) { toast.error("Please upload payment proof for online payment"); return; }
 
     if (form.repaymentType === "specific_month" && !form.repaymentMonth) {
       toast.error("Select the return month"); return;
@@ -74,32 +89,55 @@ export default function TeacherLoans() {
     if (form.repaymentType !== "manual" && !form.deductionStartMonth) {
       toast.error("Select the deduction start month"); return;
     }
-
-    const createdLoan = await addLoan({
-      teacherId: form.teacherId,
-      amount: form.amount,
-      remaining: form.amount,
-      dateIssued: form.dateIssued,
-      notes: form.notes,
-      status: "active",
-      repaymentType: form.repaymentType,
-      repaymentMonth: form.repaymentType === "specific_month" ? form.repaymentMonth : null,
-      repaymentPercentage: form.repaymentType === "percentage" ? form.repaymentPercentage : null,
-      repaymentAmount: form.repaymentType === "custom_amount" ? form.repaymentAmount : null,
-      deductionStartMonth: form.repaymentType === "manual" ? null : form.deductionStartMonth || form.dateIssued.slice(0, 7),
-    });
-    toast.success("Loan recorded");
-    if (createdLoan) {
-      printLoanReceipt(createdLoan);
+    const minimumMonth = format(new Date(), "yyyy-MM");
+    if (form.repaymentType !== "manual" &&
+      (!/^\d{4}-(0[1-9]|1[0-2])$/.test(form.deductionStartMonth) || form.deductionStartMonth < minimumMonth)) {
+      toast.error("Deduction start month must be the current month or later."); return;
     }
-    setOpen(false);
-    setForm({
-      teacherId: "", amount: 0, notes: "",
-      dateIssued: format(new Date(), "yyyy-MM-dd"),
-      deductionStartMonth: format(new Date(), "yyyy-MM"),
-      repaymentType: "manual", repaymentMonth: "", repaymentPercentage: 0, repaymentAmount: 0,
-    });
-    setLoanTeacherSearch("");
+    if (form.repaymentType === "specific_month" &&
+      (!/^\d{4}-(0[1-9]|1[0-2])$/.test(form.repaymentMonth) || form.repaymentMonth < form.deductionStartMonth)) {
+      toast.error("Return month must be the deduction start month or later."); return;
+    }
+
+    loanSubmitLock.current = true;
+    setLoanSubmitting(true);
+    try {
+      const input = {
+        paymentMode: form.paymentMode as "cash" | "online" | "bank_transfer",
+        proofImageUrl: form.proofImageUrl,
+        teacherId: form.teacherId,
+        amount: form.amount,
+        remaining: form.amount,
+        dateIssued: form.dateIssued,
+        notes: form.notes,
+        status: "active" as const,
+        repaymentType: form.repaymentType,
+        repaymentMonth: form.repaymentType === "specific_month" ? form.repaymentMonth : null,
+        repaymentPercentage: form.repaymentType === "percentage" ? form.repaymentPercentage : null,
+        repaymentAmount: form.repaymentType === "custom_amount" ? form.repaymentAmount : null,
+        deductionStartMonth: form.repaymentType === "manual" ? null : form.deductionStartMonth || form.dateIssued.slice(0, 7),
+      };
+      const fingerprint = JSON.stringify(input);
+      if (loanRequest.current && loanRequest.current.fingerprint !== fingerprint) throw new Error("Review Loan History before changing an unconfirmed loan payment.");
+      loanRequest.current ??= { id: crypto.randomUUID(), fingerprint };
+      const createdLoan = await addLoan(input, loanRequest.current.id);
+      if (!createdLoan) throw new Error("Loan save was not confirmed. Review Loan History before retrying.");
+      loanRequest.current = undefined;
+      toast.success("Loan recorded");
+      setOpen(false);
+      setForm({
+        paymentMode: "cash", proofImageUrl: "",
+        teacherId: "", amount: 0, notes: "",
+        dateIssued: format(new Date(), "yyyy-MM-dd"),
+        deductionStartMonth: format(new Date(), "yyyy-MM"),
+        repaymentType: "manual", repaymentMonth: "", repaymentPercentage: 0, repaymentAmount: 0,
+      });
+      setLoanTeacherSearch("");
+      try { printLoanReceipt(createdLoan); }
+      catch { toast.error("Loan saved. Reprint its receipt from Loan History."); }
+    } catch (error) {
+      toast.error(error && typeof error === "object" && "message" in error ? String(error.message) : "Loan was not confirmed. Please try again.");
+    } finally { loanSubmitLock.current = false; setLoanSubmitting(false); }
   };
 
   const getTeacherName = (id: string) => teachers.find((t) => t.id === id)?.name ?? "Unknown";
@@ -169,15 +207,23 @@ export default function TeacherLoans() {
     [loans, salaries, advances]
   );
 
+  const loanMonths = useMemo(() => [...new Set([
+    ...loans.map((loan) => loan.dateIssued.slice(0, 7)),
+    ...(filterMonth !== "all" ? [filterMonth] : []),
+  ])].sort().reverse(), [loans, filterMonth]);
+  const invalidDateRange = Boolean(fromDate && toDate && fromDate > toDate);
+  const hasLoanFilters = Boolean(searchQuery || filterMonth !== "all" || fromDate || toDate);
   const filteredLoans = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
-    if (!query) return calculatedLoans;
 
     return calculatedLoans.filter((loan) => {
       const teacherName = teachers.find((t) => t.id === loan.teacherId)?.name ?? "Unknown";
-      return teacherName.toLowerCase().includes(query);
+      return !invalidDateRange && teacherName.toLowerCase().includes(query)
+        && (filterMonth === "all" || loan.dateIssued.slice(0, 7) === filterMonth)
+        && (!fromDate || loan.dateIssued >= fromDate)
+        && (!toDate || loan.dateIssued <= toDate);
     });
-  }, [calculatedLoans, searchQuery, teachers]);
+  }, [calculatedLoans, searchQuery, teachers, filterMonth, fromDate, toDate, invalidDateRange]);
 
   const getRepaymentLabel = (loan: TeacherLoan) => {
     switch (loan.repaymentType) {
@@ -251,6 +297,11 @@ export default function TeacherLoans() {
     }
 
     const receiptNo = `LN-${loan.id.slice(0, 8).toUpperCase()}`;
+    const otherLoans = calculatedLoans
+      .filter((item) => item.teacherId === loan.teacherId && item.id !== loan.id)
+      .sort((first, second) => first.dateIssued.localeCompare(second.dateIssued));
+    const otherLoansPaidTotal = otherLoans.reduce((sum, item) => sum + Math.max(0, item.amount - item.remaining), 0);
+    const otherLoansRemainingTotal = otherLoans.reduce((sum, item) => sum + item.remaining, 0);
     const repaymentRows = getRepaymentDetails(loan)
       .map((detail) => `
         <tr>
@@ -259,6 +310,26 @@ export default function TeacherLoans() {
         </tr>
       `)
       .join("");
+    const otherLoanRows = otherLoans.length > 0
+      ? otherLoans
+          .map((item, index) => `
+            <tr>
+              <td>${index + 1}</td>
+              <td>${escapeHtml(formatPortalDate(item.dateIssued))}</td>
+              <td class="amount">${escapeHtml(formatPKR(item.amount))}</td>
+              <td class="amount">${escapeHtml(formatPKR(Math.max(0, item.amount - item.remaining)))}</td>
+              <td class="amount">${escapeHtml(formatPKR(item.remaining))}</td>
+              <td>${escapeHtml(getRepaymentLabel(item))}</td>
+              <td>${escapeHtml(item.repaymentType === "manual" ? "-" : item.deductionStartMonth ?? item.dateIssued.slice(0, 7))}</td>
+              <td>${escapeHtml(item.status)}</td>
+            </tr>
+          `)
+          .join("")
+      : `
+          <tr>
+            <td colspan="8">No other loan records for this teacher.</td>
+          </tr>
+        `;
 
     receiptWindow.document.write(`
       <!doctype html>
@@ -278,6 +349,7 @@ export default function TeacherLoans() {
             .section-title { margin-top: 18px; font-size: 15px; font-weight: 700; }
             .amount { font-weight: 700; }
             .notes { min-height: 48px; white-space: pre-wrap; }
+            .loan-terms { margin-top: 20px; text-align: right; font-size: 16px; line-height: 1.8; break-inside: avoid; }
             .footer { display: flex; justify-content: space-between; margin-top: 44px; font-size: 13px; }
             .signature { border-top: 1px solid #111827; padding-top: 8px; width: 220px; text-align: center; }
             @media print { body { padding: 0; } .receipt { border: none; } }
@@ -291,7 +363,7 @@ export default function TeacherLoans() {
             </div>
             <div class="meta">
               <div><strong>Receipt No:</strong> ${escapeHtml(receiptNo)}</div>
-              <div><strong>Generated:</strong> ${escapeHtml(format(new Date(), "yyyy-MM-dd"))}</div>
+              <div><strong>Generated:</strong> ${escapeHtml(formatPortalDate(new Date()))}</div>
             </div>
             <div class="section-title">Teacher Details</div>
             <table>
@@ -306,7 +378,8 @@ export default function TeacherLoans() {
               <tbody>
                 <tr><td>Loan Amount</td><td class="amount">${escapeHtml(formatPKR(loan.amount))}</td></tr>
                 <tr><td>Remaining Balance</td><td class="amount">${escapeHtml(formatPKR(loan.remaining))}</td></tr>
-                <tr><td>Date Issued</td><td>${escapeHtml(loan.dateIssued)}</td></tr>
+                <tr><td>Date Issued</td><td>${escapeHtml(formatPortalDate(loan.dateIssued))}</td></tr>
+                <tr><td>Payment Mode</td><td>${escapeHtml(loan.paymentMode ? loan.paymentMode === "bank_transfer" ? "Bank Transfer" : loan.paymentMode === "online" ? "Online" : "Cash" : "Not recorded")}</td></tr>
                 <tr><td>Status</td><td>${escapeHtml(loan.status)}</td></tr>
                 <tr><td>Estimated Completion</td><td>${escapeHtml(getEstimatedCompletion(loan))}</td></tr>
               </tbody>
@@ -315,10 +388,33 @@ export default function TeacherLoans() {
             <table>
               <tbody>${repaymentRows}</tbody>
             </table>
+            <div class="section-title">Other Loan Payment Details</div>
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Date Issued</th>
+                  <th>Amount</th>
+                  <th>Paid</th>
+                  <th>Remaining</th>
+                  <th>Repayment</th>
+                  <th>Start</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>${otherLoanRows}</tbody>
+            </table>
+            <table>
+              <tbody>
+                <tr><td>Total Paid on Other Loans</td><td class="amount">${escapeHtml(formatPKR(otherLoansPaidTotal))}</td></tr>
+                <tr><td>Total Remaining on Other Loans</td><td class="amount">${escapeHtml(formatPKR(otherLoansRemainingTotal))}</td></tr>
+              </tbody>
+            </table>
             <div class="section-title">Notes</div>
             <table>
               <tbody><tr><td class="notes">${escapeHtml(loan.notes || "-")}</td></tr></tbody>
             </table>
+            <p class="loan-terms" lang="ur" dir="rtl">اگر کسی وجہ سے ادارے نے معذرت کی تو تنخواہ سے بقیہ قرض کی کٹوتی ہوگی۔</p>
             <div class="footer">
               <div>Prepared by Admin</div>
               <div class="signature">Authorized Signature</div>
@@ -336,7 +432,8 @@ export default function TeacherLoans() {
   };
 
   const handleDeleteLoan = async (id: string) => {
-    await supabase.from("teacher_loans").delete().eq("id", id);
+    const { error } = await supabase.from("teacher_loans").delete().eq("id", id);
+    if (error) { toast.error(error.message); return; }
     toast.success("Loan deleted");
     await fetchLoans();
   };
@@ -344,6 +441,7 @@ export default function TeacherLoans() {
   const openEditLoan = (loan: TeacherLoan) => {
     setEditingLoanId(loan.id);
     setForm({
+      paymentMode: loan.paymentMode || "", proofImageUrl: loan.proofImageUrl || "",
       teacherId: loan.teacherId,
       amount: loan.amount,
       notes: loan.notes,
@@ -359,6 +457,7 @@ export default function TeacherLoans() {
   };
 
   const handleEditLoan = async () => {
+    if (loanSubmitLock.current) return;
     if (!editingLoanId || !form.teacherId || form.amount <= 0) {
       toast.error("Select teacher and enter amount");
       return;
@@ -381,33 +480,41 @@ export default function TeacherLoans() {
     }
 
     const currentLoan = loans.find((loan) => loan.id === editingLoanId);
+    if (form.paymentMode === "online" && !form.proofImageUrl) { toast.error("Please upload payment proof for online payment"); return; }
     const nextAmount = form.amount;
     const nextRemaining = currentLoan ? Math.min(currentLoan.remaining, nextAmount) : nextAmount;
 
-    await updateLoan(editingLoanId, {
-      teacherId: form.teacherId,
-      amount: nextAmount,
-      remaining: nextRemaining,
-      dateIssued: form.dateIssued,
-      deductionStartMonth: form.repaymentType === "manual" ? null : form.deductionStartMonth || form.dateIssued.slice(0, 7),
-      notes: form.notes,
-      repaymentType: form.repaymentType,
-      repaymentMonth: form.repaymentType === "specific_month" ? form.repaymentMonth : null,
-      repaymentPercentage: form.repaymentType === "percentage" ? form.repaymentPercentage : null,
-      repaymentAmount: form.repaymentType === "custom_amount" ? form.repaymentAmount : null,
-      status: nextRemaining <= 0 ? "paid" : "active",
-    });
+    loanSubmitLock.current = true;
+    setLoanSubmitting(true);
+    try {
+      await updateLoan(editingLoanId, {
+        ...(form.paymentMode ? { paymentMode: form.paymentMode as "cash" | "online" | "bank_transfer", proofImageUrl: form.proofImageUrl } : {}),
+        teacherId: form.teacherId,
+        amount: nextAmount,
+        remaining: nextRemaining,
+        dateIssued: form.dateIssued,
+        deductionStartMonth: form.repaymentType === "manual" ? null : form.deductionStartMonth || form.dateIssued.slice(0, 7),
+        notes: form.notes,
+        repaymentType: form.repaymentType,
+        repaymentMonth: form.repaymentType === "specific_month" ? form.repaymentMonth : null,
+        repaymentPercentage: form.repaymentType === "percentage" ? form.repaymentPercentage : null,
+        repaymentAmount: form.repaymentType === "custom_amount" ? form.repaymentAmount : null,
+        status: nextRemaining <= 0 ? "paid" : "active",
+      });
 
-    toast.success("Loan updated");
-    setEditOpen(false);
-    setEditingLoanId(null);
-    setLoanTeacherSearch("");
-    setForm({
-      teacherId: "", amount: 0, notes: "",
-      dateIssued: format(new Date(), "yyyy-MM-dd"),
-      deductionStartMonth: format(new Date(), "yyyy-MM"),
-      repaymentType: "manual", repaymentMonth: "", repaymentPercentage: 0, repaymentAmount: 0,
-    });
+      toast.success("Loan updated");
+      setEditOpen(false);
+      setEditingLoanId(null);
+      setLoanTeacherSearch("");
+      setForm({
+        paymentMode: "cash", proofImageUrl: "",
+        teacherId: "", amount: 0, notes: "",
+        dateIssued: format(new Date(), "yyyy-MM-dd"),
+        deductionStartMonth: format(new Date(), "yyyy-MM"),
+        repaymentType: "manual", repaymentMonth: "", repaymentPercentage: 0, repaymentAmount: 0,
+      });
+    } catch (error) { toast.error(error && typeof error === "object" && "message" in error ? String(error.message) : "Loan update failed"); }
+    finally { loanSubmitLock.current = false; setLoanSubmitting(false); }
   };
 
   return (
@@ -485,6 +592,7 @@ export default function TeacherLoans() {
           <Dialog
             open={open}
             onOpenChange={(nextOpen) => {
+              if (loanSubmitLock.current) return;
               setOpen(nextOpen);
               if (!nextOpen) setLoanTeacherSearch("");
             }}
@@ -492,9 +600,9 @@ export default function TeacherLoans() {
             {permissions.canEditTeachers && (
               <DialogTrigger asChild><Button size="sm"><Plus className="h-4 w-4 mr-1" /> Add Loan</Button></DialogTrigger>
             )}
-            <DialogContent className="max-w-md">
+            <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
               <DialogHeader><DialogTitle>Record Loan</DialogTitle></DialogHeader>
-              <div className="space-y-3">
+              <fieldset className="min-w-0 space-y-3" disabled={loanSubmitting}>
               <div>
                 <Label>Teacher</Label>
                 <Select value={form.teacherId} onValueChange={(v) => setForm({ ...form, teacherId: v })}>
@@ -525,7 +633,9 @@ export default function TeacherLoans() {
                 </Select>
               </div>
               <div><Label>Amount</Label><Input type="number" value={form.amount} onChange={(e) => setForm({ ...form, amount: Number(e.target.value) })} /></div>
-              <div><Label>Date Issued</Label><Input type="date" value={form.dateIssued} onChange={(e) => setForm({ ...form, dateIssued: e.target.value, deductionStartMonth: form.deductionStartMonth || e.target.value.slice(0, 7) })} /></div>
+              <div><Label>Date Issued</Label><DateInput value={form.dateIssued} onChange={(e) => setForm({ ...form, dateIssued: e.target.value, deductionStartMonth: form.deductionStartMonth || e.target.value.slice(0, 7) })} /></div>
+              <div><Label htmlFor="loan-payment-mode">Payment Mode</Label><Select value={form.paymentMode || "cash"} onValueChange={paymentMode => setForm({ ...form, paymentMode })}><SelectTrigger id="loan-payment-mode"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="cash">Cash</SelectItem><SelectItem value="online">Online</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem></SelectContent></Select></div>
+              {form.paymentMode === "online" && <ProofUpload value={form.proofImageUrl} onChange={proofImageUrl => setForm({ ...form, proofImageUrl })} required />}
 
               <div>
                 <Label>Repayment Method</Label>
@@ -542,9 +652,11 @@ export default function TeacherLoans() {
 
               {form.repaymentType !== "manual" && (
                 <div>
-                  <Label>Deduction Start Month</Label>
+                  <Label htmlFor="add-loan-deduction-month">Deduction Start Month</Label>
                   <Input
+                    id="add-loan-deduction-month"
                     type="month"
+                    min={currentMonth}
                     value={form.deductionStartMonth}
                     onChange={(e) => setForm({ ...form, deductionStartMonth: e.target.value })}
                   />
@@ -553,8 +665,8 @@ export default function TeacherLoans() {
 
               {form.repaymentType === "specific_month" && (
                 <div>
-                  <Label>Return Month</Label>
-                  <Input type="month" value={form.repaymentMonth} onChange={(e) => setForm({ ...form, repaymentMonth: e.target.value })} />
+                  <Label htmlFor="add-loan-return-month">Return Month</Label>
+                  <Input id="add-loan-return-month" type="month" min={form.deductionStartMonth > currentMonth ? form.deductionStartMonth : currentMonth} value={form.repaymentMonth} onChange={(e) => setForm({ ...form, repaymentMonth: e.target.value })} />
                 </div>
               )}
 
@@ -573,8 +685,8 @@ export default function TeacherLoans() {
               )}
 
               <div><Label>Notes</Label><Input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></div>
-              <Button className="w-full" onClick={handleSubmit}>Record Loan</Button>
-              </div>
+              <Button className="w-full" onClick={handleSubmit}>{loanSubmitting ? "Saving..." : "Record Loan"}</Button>
+              </fieldset>
             </DialogContent>
           </Dialog>
         </div>
@@ -582,21 +694,44 @@ export default function TeacherLoans() {
 
       <Card>
         <CardHeader>
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <CardTitle className="text-lg">All Loans</CardTitle>
-            <div className="relative w-full sm:max-w-xs">
+          <CardTitle className="text-lg">All Loans</CardTitle>
+          <div className="flex flex-wrap items-end gap-4">
+            <div className="w-full space-y-2 sm:w-64">
+              <Label htmlFor="loan-name-filter">Teacher Name</Label>
+              <div className="relative">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
+                id="loan-name-filter"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search by teacher name"
                 className="pl-9"
               />
+              </div>
             </div>
+            <div className="w-full space-y-2 sm:w-44">
+              <Label htmlFor="loan-month-filter">Issued Month</Label>
+              <Select value={filterMonth} onValueChange={setFilterMonth}>
+                <SelectTrigger id="loan-month-filter"><SelectValue /></SelectTrigger>
+                <SelectContent><SelectItem value="all">All Months</SelectItem>
+                  {loanMonths.map((month) => <SelectItem key={month} value={month}>{formatFeeMonth(month)}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="w-full space-y-2 sm:w-44">
+              <Label htmlFor="loan-from-date">From Date</Label>
+              <DateInput id="loan-from-date" value={fromDate} aria-invalid={invalidDateRange} aria-describedby={invalidDateRange ? "loan-date-error" : undefined} onValueChange={(date) => setFromDate(date)} />
+            </div>
+            <div className="w-full space-y-2 sm:w-44">
+              <Label htmlFor="loan-to-date">To Date</Label>
+              <DateInput id="loan-to-date" value={toDate} aria-invalid={invalidDateRange} aria-describedby={invalidDateRange ? "loan-date-error" : undefined} onValueChange={(date) => setToDate(date)} />
+            </div>
+            <Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" aria-label="Clear loan filters" disabled={!hasLoanFilters} onClick={() => { setSearchQuery(""); setFilterMonth("all"); setFromDate(""); setToDate(""); }}><RotateCcw className="h-4 w-4" /></Button></TooltipTrigger><TooltipContent>Clear loan filters</TooltipContent></Tooltip>
           </div>
+          {invalidDateRange && <p id="loan-date-error" role="alert" className="text-sm text-destructive">From date must be on or before To date.</p>}
         </CardHeader>
         <CardContent>
-          {loading ? <p className="text-sm text-muted-foreground text-center py-8">Loading...</p> : loans.length === 0 ? <p className="text-sm text-muted-foreground text-center py-8">No loans recorded.</p> : filteredLoans.length === 0 ? <p className="text-sm text-muted-foreground text-center py-8">No loans match that teacher name.</p> : (
+          {loading ? <p className="text-sm text-muted-foreground text-center py-8">Loading...</p> : loans.length === 0 ? <p className="text-sm text-muted-foreground text-center py-8">No loans recorded.</p> : filteredLoans.length === 0 ? <p className="text-sm text-muted-foreground text-center py-8">No loans match the selected filters.</p> : (
             <Table>
               <TableHeader><TableRow>
                 <TableHead>S.No</TableHead><TableHead>Teacher</TableHead><TableHead>Amount</TableHead><TableHead>Remaining</TableHead><TableHead>Repayment</TableHead><TableHead>Start</TableHead><TableHead>Est. Completion</TableHead><TableHead>Date Issued</TableHead><TableHead>Status</TableHead><TableHead>Notes</TableHead>{permissions.canEditTeachers && <TableHead>Actions</TableHead>}
@@ -611,7 +746,7 @@ export default function TeacherLoans() {
                      <TableCell><Badge variant="outline">{getRepaymentLabel(l)}</Badge></TableCell>
                      <TableCell className="text-muted-foreground text-xs">{l.repaymentType === "manual" ? "-" : l.deductionStartMonth ?? l.dateIssued.slice(0, 7)}</TableCell>
                      <TableCell className="text-muted-foreground text-xs">{getEstimatedCompletion(l)}</TableCell>
-                     <TableCell>{l.dateIssued}</TableCell>
+                     <TableCell>{formatPortalDate(l.dateIssued)}</TableCell>
                     <TableCell><Badge variant={l.status === "active" ? "destructive" : "default"}>{l.status}</Badge></TableCell>
                     <TableCell className="text-muted-foreground">{l.notes}</TableCell>
                     {permissions.canEditTeachers && (
@@ -654,11 +789,13 @@ export default function TeacherLoans() {
       <Dialog
         open={editOpen}
         onOpenChange={(nextOpen) => {
+          if (loanSubmitLock.current) return;
           setEditOpen(nextOpen);
           if (!nextOpen) {
             setEditingLoanId(null);
             setLoanTeacherSearch("");
             setForm({
+              paymentMode: "cash", proofImageUrl: "",
               teacherId: "", amount: 0, notes: "",
               dateIssued: format(new Date(), "yyyy-MM-dd"),
               deductionStartMonth: format(new Date(), "yyyy-MM"),
@@ -667,9 +804,11 @@ export default function TeacherLoans() {
           }
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
           <DialogHeader><DialogTitle>Edit Loan</DialogTitle></DialogHeader>
-          <div className="space-y-3">
+          <fieldset className="min-w-0 space-y-3" disabled={loanSubmitting}>
+            <div><Label htmlFor="edit-loan-payment-mode">Payment Mode</Label><Select value={form.paymentMode || "unknown"} onValueChange={paymentMode => setForm({ ...form, paymentMode: paymentMode === "unknown" ? "" : paymentMode })}><SelectTrigger id="edit-loan-payment-mode"><SelectValue /></SelectTrigger><SelectContent>{!loans.find(loan => loan.id === editingLoanId)?.paymentMode && <SelectItem value="unknown">Not recorded (legacy)</SelectItem>}<SelectItem value="cash">Cash</SelectItem><SelectItem value="online">Online</SelectItem><SelectItem value="bank_transfer">Bank Transfer</SelectItem></SelectContent></Select></div>
+            {form.paymentMode === "online" && <ProofUpload value={form.proofImageUrl} onChange={proofImageUrl => setForm({ ...form, proofImageUrl })} required />}
             <div>
               <Label>Teacher</Label>
               <Select value={form.teacherId} onValueChange={(v) => setForm({ ...form, teacherId: v })}>
@@ -700,7 +839,7 @@ export default function TeacherLoans() {
               </Select>
             </div>
             <div><Label>Loan Amount</Label><Input type="number" value={form.amount} onChange={(e) => setForm({ ...form, amount: Number(e.target.value) })} /></div>
-            <div><Label>Date Issued</Label><Input type="date" value={form.dateIssued} onChange={(e) => setForm({ ...form, dateIssued: e.target.value, deductionStartMonth: form.deductionStartMonth || e.target.value.slice(0, 7) })} /></div>
+            <div><Label>Date Issued</Label><DateInput value={form.dateIssued} onChange={(e) => setForm({ ...form, dateIssued: e.target.value, deductionStartMonth: form.deductionStartMonth || e.target.value.slice(0, 7) })} /></div>
 
             <div>
               <Label>Repayment Method</Label>
@@ -748,8 +887,8 @@ export default function TeacherLoans() {
             )}
 
             <div><Label>Notes</Label><Input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></div>
-            <Button className="w-full" onClick={handleEditLoan}>Save Changes</Button>
-          </div>
+            <Button className="w-full" onClick={handleEditLoan}>{loanSubmitting ? "Saving..." : "Save Changes"}</Button>
+          </fieldset>
         </DialogContent>
       </Dialog>
 
@@ -768,7 +907,7 @@ export default function TeacherLoans() {
                     <TableCell className="font-medium">{getTeacherName(bonus.teacherId)}</TableCell>
                     <TableCell className="font-semibold text-primary">{formatPKR(bonus.amount)}</TableCell>
                     <TableCell>{bonus.month}</TableCell>
-                    <TableCell>{bonus.dateGiven}</TableCell>
+                    <TableCell>{formatPortalDate(bonus.dateGiven)}</TableCell>
                     <TableCell><Badge variant={bonus.paymentMode === "online" ? "default" : "secondary"}>{bonus.paymentMode}</Badge></TableCell>
                     <TableCell className="max-w-[200px] truncate text-muted-foreground">{bonus.notes || "-"}</TableCell>
                     {permissions.canEditTeachers && (
